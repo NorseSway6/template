@@ -5,14 +5,22 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/grpc"
 
 	"github.com/NorseSway6/template.git/internal/config"
 	pushgateway "github.com/NorseSway6/template.git/internal/gateway/push"
+	grpcserver "github.com/NorseSway6/template.git/internal/grpc"
+	grpcpositioncreatehandler "github.com/NorseSway6/template.git/internal/grpc/positions/create"
+	grpcpositiongethandler "github.com/NorseSway6/template.git/internal/grpc/positions/get"
+	grpccreatehandler "github.com/NorseSway6/template.git/internal/grpc/trip/create"
+	grpcfinishhandler "github.com/NorseSway6/template.git/internal/grpc/trip/finish"
+	grpcgethandler "github.com/NorseSway6/template.git/internal/grpc/trip/get"
 	httpserver "github.com/NorseSway6/template.git/internal/http"
 	httpidem "github.com/NorseSway6/template.git/internal/http/idempotency"
 	"github.com/NorseSway6/template.git/internal/http/middleware"
@@ -42,6 +50,7 @@ type Container struct {
 	cancelShutdown  context.CancelFunc
 	pool            *pgxpool.Pool
 	server          *http.Server
+	grpcServer      *grpc.Server
 	positionQueue   *positions.Queue
 	positionScanner *positions.Scanner
 	positionPool    *positions.Pool
@@ -137,6 +146,25 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger, shutdownOT
 	createPositionUC := positioncreateuc.New(tripRepo, tx, now, positionMetrics)
 	getPositionsUC := positiongetuc.New(tripRepo)
 
+	// gRPc
+	grpcService := grpcserver.NewTripService(
+		grpccreatehandler.New(createUC),
+		grpcgethandler.New(getUC),
+		grpcfinishhandler.New(finishUC),
+		grpcpositioncreatehandler.New(createPositionUC, positionQueue),
+		grpcpositiongethandler.New(getPositionsUC),
+	)
+	grpcSrv, err := grpcserver.NewServer(grpcService, logger)
+	if err != nil {
+		positionScanner.Stop()
+		ticker.Stop()
+		pushClient.Close()
+		positionQueue.Close()
+		pool.Close()
+		_ = positionMetrics.Shutdown()
+		return nil, fmt.Errorf("create gRPC server: %w", err)
+	}
+
 	// HTTP
 	srv := httpserver.NewServer(
 		createhandler.New(createUC),
@@ -159,6 +187,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger, shutdownOT
 		positionScanner: positionScanner,
 		positionPool:    positionPool,
 		pushClient:      pushClient,
+		grpcServer:      grpcSrv,
 		positionMetrics: positionMetrics,
 		server: &http.Server{
 			Addr:              cfg.HttpAddr,
@@ -174,6 +203,11 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger, shutdownOT
 
 // Run запускает сервер и ждет отмены ctx, затем делает graceful shutdown.
 func (c *Container) Run(ctx context.Context) error {
+	grpcListener, err := net.Listen("tcp", c.cfg.GrpcAddr)
+	if err != nil {
+		return fmt.Errorf("listen gRPC on %s: %w", c.cfg.GrpcAddr, err)
+	}
+
 	serviceCtx := context.WithoutCancel(ctx)
 	scannerCtx, cancelScanner := context.WithCancel(serviceCtx)
 	defer cancelScanner()
@@ -191,10 +225,15 @@ func (c *Container) Run(ctx context.Context) error {
 		c.positionPool.Run(workersCtx)
 	}()
 
-	errCh := make(chan error, 1)
+	errCh := make(chan error, 2)
 	go func() {
 		if err := c.server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
+		}
+	}()
+	go func() {
+		if err := c.grpcServer.Serve(grpcListener); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+			errCh <- fmt.Errorf("gRPC server serve: %w", err)
 		}
 	}()
 
@@ -212,6 +251,20 @@ func (c *Container) Run(ctx context.Context) error {
 	shutdownErr := c.server.Shutdown(shutdownCtx)
 	if shutdownErr != nil {
 		shutdownErr = errors.Join(shutdownErr, c.server.Close())
+	}
+
+	grpcStopDone := make(chan struct{})
+	go func() {
+		c.grpcServer.GracefulStop()
+		close(grpcStopDone)
+	}()
+	var grpcShutdownErr error
+	select {
+	case <-grpcStopDone:
+	case <-shutdownCtx.Done():
+		c.grpcServer.Stop()
+		<-grpcStopDone
+		grpcShutdownErr = fmt.Errorf("stop gRPC server: %w", shutdownCtx.Err())
 	}
 
 	cancelScanner()
@@ -241,7 +294,7 @@ func (c *Container) Run(ctx context.Context) error {
 		poolErr = fmt.Errorf("drain position worker pool: %w", shutdownCtx.Err())
 	}
 
-	return errors.Join(runErr, shutdownErr, scannerErr, poolErr)
+	return errors.Join(runErr, shutdownErr, grpcShutdownErr, scannerErr, poolErr)
 }
 
 // Close освобождает ресурсы.

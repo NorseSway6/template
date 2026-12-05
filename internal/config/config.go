@@ -10,6 +10,7 @@ import (
 // Config хранит настройки сервиса.
 type Config struct {
 	HttpAddr                string
+	GrpcAddr                string
 	LogLevel                string
 	DatabaseURL             string
 	PushHTTPUrl             string
@@ -37,6 +38,11 @@ func LoadAndValidateConfig() (Config, error) {
 	httpAddr := os.Getenv("HTTP_ADDR")
 	if httpAddr == "" {
 		return Config{}, fmt.Errorf("HTTP_ADDR is required")
+	}
+
+	grpcAddr := os.Getenv("GRPC_ADDR")
+	if grpcAddr == "" {
+		return Config{}, fmt.Errorf("GRPC_ADDR is required")
 	}
 
 	logLevel := os.Getenv("LOG_LEVEL")
@@ -141,6 +147,7 @@ func LoadAndValidateConfig() (Config, error) {
 
 	cfg := Config{
 		HttpAddr:                httpAddr,
+		GrpcAddr:                grpcAddr,
 		LogLevel:                logLevel,
 		DatabaseURL:             databaseURL,
 		PushHTTPUrl:             pushURL,
