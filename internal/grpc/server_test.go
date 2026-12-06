@@ -8,12 +8,13 @@ import (
 	"testing"
 	"time"
 
-	domaintrip "github.com/NorseSway6/template.git/internal/domain/trip"
-	tripv1 "github.com/NorseSway6/template.git/internal/generated/trip/v1"
-	tripget "github.com/NorseSway6/template.git/internal/grpc/trip/get"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/test/bufconn"
+
+	domaintrip "github.com/NorseSway6/template.git/internal/domain/trip"
+	tripv1 "github.com/NorseSway6/template.git/internal/generated/trip/v1"
+	tripget "github.com/NorseSway6/template.git/internal/grpc/trip/get"
 )
 
 type getTripUsecaseFunc func(context.Context, string) (*domaintrip.Trip, error)

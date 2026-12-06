@@ -4,11 +4,12 @@ import (
 	"fmt"
 	"time"
 
+	"google.golang.org/protobuf/types/known/timestamppb"
+
 	"github.com/NorseSway6/template.git/internal/domain/trip"
 	dtrip "github.com/NorseSway6/template.git/internal/domain/trip"
 	tripv1 "github.com/NorseSway6/template.git/internal/generated/trip/v1"
 	"github.com/NorseSway6/template.git/internal/model"
-	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // toInput преобразует gRPC-запрос в структуру CreateTripInput.

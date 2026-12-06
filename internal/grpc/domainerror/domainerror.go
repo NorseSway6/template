@@ -5,9 +5,10 @@ import (
 	"errors"
 	"log/slog"
 
-	"github.com/NorseSway6/template.git/internal/domain/trip"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/NorseSway6/template.git/internal/domain/trip"
 )
 
 type loggerContextKey struct{}

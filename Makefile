@@ -26,6 +26,13 @@ generate:
 		--go-grpc_out=internal/generated --go-grpc_opt=paths=source_relative \
 		-I contracts/proto \
 		contracts/proto/trip/v1/trip_service.proto
+	protoc \
+		--go_out=internal/generated --go_opt=paths=source_relative \
+		'--go_opt=Mpush/v1/push.proto=github.com/NorseSway6/template.git/internal/generated/push/v1;pushv1' \
+		--go-grpc_out=internal/generated --go-grpc_opt=paths=source_relative \
+		'--go-grpc_opt=Mpush/v1/push.proto=github.com/NorseSway6/template.git/internal/generated/push/v1;pushv1' \
+		-I contracts/proto \
+		contracts/proto/push/v1/push.proto
 	go generate ./...
 
 env-start:

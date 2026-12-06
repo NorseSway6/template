@@ -1,107 +1,84 @@
 package push
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
-	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
-	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
-	api "github.com/NorseSway6/template.git/internal/generated"
+	pushv1 "github.com/NorseSway6/template.git/internal/generated/push/v1"
 )
 
 // Client представляет собой клиент для взаимодействия с push-сервисом.
 type Client struct {
-	baseURL   string
-	http      *http.Client
-	transport *http.Transport
+	client   pushv1.PushServiceClient
+	conn     *grpc.ClientConn
+	timeout  time.Duration
+	requests metric.Int64Counter
 }
 
-type HTTPStatusError struct {
-	StatusCode int
-}
-
-// Error возвращает строковое представление ошибки HTTPStatusError.
-func (e *HTTPStatusError) Error() string {
-	return fmt.Sprintf("push service returned HTTP status %d", e.StatusCode)
-}
-
-// New создает новый экземпляр клиента push-сервиса.
-func New(baseURL string, timeout time.Duration) (*Client, error) {
-	parsed, err := url.ParseRequestURI(baseURL)
-	if err != nil {
-		return nil, fmt.Errorf("parse push service URL: %w", err)
-	}
-	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return nil, errors.New("push service URL must be an absolute HTTP or HTTPS URL")
+// New создает gRPC-клиент Push Service и переиспользуемое соединение.
+func New(address string, timeout time.Duration) (*Client, error) {
+	if strings.TrimSpace(address) == "" {
+		return nil, fmt.Errorf("push service gRPC address is required")
 	}
 	if timeout <= 0 {
 		return nil, fmt.Errorf("push service timeout must be positive, got %s", timeout)
 	}
 
-	transport, ok := http.DefaultTransport.(*http.Transport)
-	if !ok {
-		return nil, errors.New("default HTTP transport is not *http.Transport")
+	requests, err := otel.Meter("tripgo/gateway/push").Int64Counter("tripgo.push.grpc_requests")
+	if err != nil {
+		return nil, fmt.Errorf("create push gRPC request metric: %w", err)
 	}
-	tr := transport.Clone()
+
+	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return nil, fmt.Errorf("create push service gRPC connection: %w", err)
+	}
+
 	return &Client{
-		baseURL:   strings.TrimRight(baseURL, "/"),
-		transport: tr,
-		http: &http.Client{
-			Timeout:   timeout,
-			Transport: otelhttp.NewTransport(tr),
-		},
+		client:   pushv1.NewPushServiceClient(conn),
+		conn:     conn,
+		timeout:  timeout,
+		requests: requests,
 	}, nil
 }
 
 // RequestPosition отправляет запрос на получение позиции водителя для указанного tripID и driverID.
 func (c *Client) RequestPosition(ctx context.Context, tripID, driverID string) error {
-	recipientID, err := uuid.Parse(driverID)
-	if err != nil {
+	if _, err := uuid.Parse(driverID); err != nil {
 		return fmt.Errorf("parse push recipient ID: %w", err)
 	}
-	data := map[string]string{"trip_id": tripID}
-	payload := api.PushRequest{
+
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+
+	_, err := c.client.SendPush(ctx, &pushv1.SendPushRequest{
 		RequestId:   uuid.NewString(),
-		RecipientId: recipientID,
-		Kind:        api.REQUESTPOSITION,
-		Data:        &data,
-	}
-	body, err := json.Marshal(payload)
+		RecipientId: driverID,
+		Kind:        pushv1.PushKind_PUSH_KIND_REQUEST_POSITION,
+		Data:        map[string]string{"trip_id": tripID},
+	})
+	code := status.Code(err)
+	c.requests.Add(ctx, 1, metric.WithAttributes(attribute.String("grpc.status_code", code.String())))
 	if err != nil {
-		return fmt.Errorf("encode push request: %w", err)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/api/v1/push", bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("create push request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return fmt.Errorf("send push request: %w", err)
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
-
-	if resp.StatusCode >= http.StatusBadRequest {
-		return &HTTPStatusError{StatusCode: resp.StatusCode}
-	}
-	if resp.StatusCode != http.StatusAccepted {
-		return fmt.Errorf("push service returned unexpected HTTP status %d", resp.StatusCode)
+		return fmt.Errorf("push service SendPush failed with gRPC status %s: %w", code, err)
 	}
 	return nil
 }
 
-// Close закрывает соединения, используемые клиентом.
-func (c *Client) Close() {
-	c.transport.CloseIdleConnections()
+// Close закрывает соединение с Push Service.
+func (c *Client) Close() error {
+	if err := c.conn.Close(); err != nil {
+		return fmt.Errorf("close push service gRPC connection: %w", err)
+	}
+	return nil
 }

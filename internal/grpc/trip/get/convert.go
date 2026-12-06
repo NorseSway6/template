@@ -4,9 +4,10 @@ import (
 	"fmt"
 	"time"
 
+	"google.golang.org/protobuf/types/known/timestamppb"
+
 	domaintrip "github.com/NorseSway6/template.git/internal/domain/trip"
 	tripv1 "github.com/NorseSway6/template.git/internal/generated/trip/v1"
-	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // toProto преобразует структуру Trip в gRPC-ответ.

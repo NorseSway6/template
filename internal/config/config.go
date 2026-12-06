@@ -13,7 +13,13 @@ type Config struct {
 	GrpcAddr                string
 	LogLevel                string
 	DatabaseURL             string
+	PushGRPCAddr            string
 	PushHTTPUrl             string
+	BrokerBrokers           string
+	TripEventsTopic         string
+	TripCommandsTopic       string
+	TripCommandsDLQTopic    string
+	ConsumerGroup           string
 	DatabaseMaxConns        int32
 	DatabaseMinConns        int32
 	PositionQueueSize       int32
@@ -31,6 +37,20 @@ type Config struct {
 	PositionCheckInterval   time.Duration
 	PositionStaleAfter      time.Duration
 	PushRequestTimeout      time.Duration
+}
+
+// externalServicesConfig хранит настройки внешних сервисов, таких как push-сервис и брокер сообщений.
+type externalServicesConfig struct {
+	pushGRPCAddr    string
+	brokerBrokers   string
+	tripEventsTopic string
+}
+
+// commandConsumerConfig хранит настройки для потребителя команд поездок.
+type commandConsumerConfig struct {
+	topic    string
+	dlqTopic string
+	group    string
 }
 
 // LoadConfig загружает из .env конфигурацию и валидирует.
@@ -58,6 +78,15 @@ func LoadAndValidateConfig() (Config, error) {
 	pushURL := os.Getenv("PUSH_HTTP_URL")
 	if pushURL == "" {
 		return Config{}, fmt.Errorf("PUSH_HTTP_URL is required")
+	}
+
+	externalServices, err := loadExternalServicesConfig()
+	if err != nil {
+		return Config{}, err
+	}
+	commandConsumer, err := loadCommandConsumerConfig()
+	if err != nil {
+		return Config{}, err
 	}
 
 	databaseMaxConns, err := parseIntEnvVar("DATABASE_MAX_CONNS")
@@ -150,7 +179,13 @@ func LoadAndValidateConfig() (Config, error) {
 		GrpcAddr:                grpcAddr,
 		LogLevel:                logLevel,
 		DatabaseURL:             databaseURL,
+		PushGRPCAddr:            externalServices.pushGRPCAddr,
 		PushHTTPUrl:             pushURL,
+		BrokerBrokers:           externalServices.brokerBrokers,
+		TripEventsTopic:         externalServices.tripEventsTopic,
+		TripCommandsTopic:       commandConsumer.topic,
+		TripCommandsDLQTopic:    commandConsumer.dlqTopic,
+		ConsumerGroup:           commandConsumer.group,
 		DatabaseMaxConns:        databaseMaxConns,
 		DatabaseMinConns:        databaseMinConns,
 		PositionQueueSize:       queueSize,
@@ -208,6 +243,50 @@ func LoadAndValidateConfig() (Config, error) {
 		}
 	}
 
+	return cfg, nil
+}
+
+// loadExternalServicesConfig загружает конфигурацию внешних сервисов из переменных окружения.
+func loadExternalServicesConfig() (externalServicesConfig, error) {
+	cfg := externalServicesConfig{
+		pushGRPCAddr:    os.Getenv("PUSH_GRPC_ADDR"),
+		brokerBrokers:   os.Getenv("BROKER_BROKERS"),
+		tripEventsTopic: os.Getenv("TRIP_EVENTS_TOPIC"),
+	}
+	for _, required := range []struct {
+		name  string
+		value string
+	}{
+		{name: "PUSH_GRPC_ADDR", value: cfg.pushGRPCAddr},
+		{name: "BROKER_BROKERS", value: cfg.brokerBrokers},
+		{name: "TRIP_EVENTS_TOPIC", value: cfg.tripEventsTopic},
+	} {
+		if required.value == "" {
+			return externalServicesConfig{}, fmt.Errorf("%s is required", required.name)
+		}
+	}
+	return cfg, nil
+}
+
+// loadCommandConsumerConfig загружает конфигурацию потребителя команд поездок из переменных окружения.
+func loadCommandConsumerConfig() (commandConsumerConfig, error) {
+	cfg := commandConsumerConfig{
+		topic:    os.Getenv("TRIP_COMMANDS_TOPIC"),
+		dlqTopic: os.Getenv("TRIP_COMMANDS_DLQ_TOPIC"),
+		group:    os.Getenv("CONSUMER_GROUP"),
+	}
+	for _, required := range []struct {
+		name  string
+		value string
+	}{
+		{name: "TRIP_COMMANDS_TOPIC", value: cfg.topic},
+		{name: "TRIP_COMMANDS_DLQ_TOPIC", value: cfg.dlqTopic},
+		{name: "CONSUMER_GROUP", value: cfg.group},
+	} {
+		if required.value == "" {
+			return commandConsumerConfig{}, fmt.Errorf("%s is required", required.name)
+		}
+	}
 	return cfg, nil
 }
 

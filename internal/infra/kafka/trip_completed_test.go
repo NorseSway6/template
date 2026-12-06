@@ -1,0 +1,224 @@
+package kafka
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/segmentio/kafka-go"
+
+	"github.com/NorseSway6/template.git/internal/domain/trip"
+)
+
+const (
+	testTripEventsTopic = "trip.events.v1"
+	testTripID          = "trip-123"
+)
+
+type testMessageWriter struct {
+	messages []kafka.Message
+	err      error
+	closed   bool
+}
+
+func (w *testMessageWriter) WriteMessages(_ context.Context, messages ...kafka.Message) error {
+	w.messages = append(w.messages, messages...)
+	return w.err
+}
+
+func (w *testMessageWriter) Close() error {
+	w.closed = true
+	return nil
+}
+
+func TestPublishTripCompletedWritesExpectedMessage(t *testing.T) {
+	startedAt := time.Date(2026, 8, 24, 12, 0, 0, 0, time.FixedZone("local", 3*60*60))
+	finishedAt := time.Date(2026, 8, 24, 12, 18, 0, 0, time.FixedZone("local", 3*60*60))
+	occurredAt := time.Date(2026, 8, 24, 12, 19, 0, 0, time.FixedZone("local", 3*60*60))
+	writer := &testMessageWriter{}
+	producer := &TripCompletedProducer{
+		writer: writer,
+		topic:  testTripEventsTopic,
+		now:    func() time.Time { return occurredAt },
+	}
+
+	err := producer.PublishTripCompleted(context.Background(), &trip.Trip{
+		ID:         testTripID,
+		UserID:     "user-456",
+		DriverID:   "driver-789",
+		Price:      1450,
+		StartedAt:  startedAt,
+		FinishedAt: &finishedAt,
+	})
+	if err != nil {
+		t.Fatalf("PublishTripCompleted() error = %v", err)
+	}
+	if len(writer.messages) != 1 {
+		t.Fatalf("messages count = %d, want 1", len(writer.messages))
+	}
+
+	message := writer.messages[0]
+	if message.Topic != testTripEventsTopic {
+		t.Errorf("topic = %q, want %s", message.Topic, testTripEventsTopic)
+	}
+	if string(message.Key) != testTripID {
+		t.Errorf("key = %q, want %s", message.Key, testTripID)
+	}
+
+	var event map[string]any
+	if err := json.Unmarshal(message.Value, &event); err != nil {
+		t.Fatalf("decode event JSON: %v", err)
+	}
+	if event["event_type"] != tripCompletedEventType {
+		t.Errorf("event_type = %v, want %q", event["event_type"], tripCompletedEventType)
+	}
+	if event["trip_id"] != testTripID || event["user_id"] != "user-456" || event["driver_id"] != "driver-789" {
+		t.Errorf("event participants = %#v", event)
+	}
+	if event["price"] != float64(1450) {
+		t.Errorf("price = %v, want 1450", event["price"])
+	}
+	for field, want := range map[string]string{
+		"started_at":  startedAt.UTC().Format(time.RFC3339),
+		"finished_at": finishedAt.UTC().Format(time.RFC3339),
+		"occurred_at": occurredAt.UTC().Format(time.RFC3339),
+	} {
+		if got, ok := event[field].(string); !ok || got != want {
+			t.Errorf("%s = %v, want %q", field, event[field], want)
+		}
+	}
+
+	eventID, ok := event["event_id"].(string)
+	if !ok {
+		t.Fatalf("event_id = %v, want UUID string", event["event_id"])
+	}
+	if _, err := uuid.Parse(eventID); err != nil {
+		t.Fatalf("event_id = %q, want UUID: %v", eventID, err)
+	}
+
+	headers := make(map[string]string, len(message.Headers))
+	for _, header := range message.Headers {
+		headers[header.Key] = string(header.Value)
+	}
+	if headers["event_type"] != tripCompletedEventType {
+		t.Errorf("event_type header = %q", headers["event_type"])
+	}
+	if headers["event_id"] != eventID {
+		t.Errorf("event_id header = %q, body = %q", headers["event_id"], eventID)
+	}
+	if headers["content-type"] != "application/json" {
+		t.Errorf("content-type header = %q, want application/json", headers["content-type"])
+	}
+}
+
+func TestPublishTripCompletedReturnsWriteError(t *testing.T) {
+	wantErr := errors.New("broker unavailable")
+	writer := &testMessageWriter{err: wantErr}
+	producer := &TripCompletedProducer{
+		writer: writer,
+		topic:  testTripEventsTopic,
+		now:    time.Now,
+	}
+	finishedAt := time.Now()
+
+	err := producer.PublishTripCompleted(context.Background(), &trip.Trip{
+		ID:         testTripID,
+		StartedAt:  finishedAt,
+		FinishedAt: &finishedAt,
+	})
+	if !errors.Is(err, wantErr) {
+		t.Errorf("PublishTripCompleted() error = %v, want wrapped %v", err, wantErr)
+	}
+}
+
+func TestPublishTripCompletedRejectsMissingTripData(t *testing.T) {
+	producer := &TripCompletedProducer{writer: &testMessageWriter{}, now: time.Now}
+	if err := producer.PublishTripCompleted(context.Background(), nil); err == nil {
+		t.Error("PublishTripCompleted(nil) error = nil, want validation error")
+	}
+	if err := producer.PublishTripCompleted(context.Background(), &trip.Trip{}); err == nil {
+		t.Error("PublishTripCompleted() without finished_at error = nil, want validation error")
+	}
+}
+
+func TestNewTripCompletedProducerValidatesConfiguration(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		brokers string
+		topic   string
+	}{
+		{name: "missing broker", topic: testTripEventsTopic},
+		{name: "empty broker entry", brokers: "broker:9092,", topic: testTripEventsTopic},
+		{name: "missing topic", brokers: "broker:9092"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if _, err := NewTripCompletedProducer(test.brokers, test.topic); err == nil {
+				t.Fatal("NewTripCompletedProducer() error = nil, want configuration error")
+			}
+		})
+	}
+}
+
+func TestTripCompletedProducerClose(t *testing.T) {
+	writer := &testMessageWriter{}
+	producer := &TripCompletedProducer{writer: writer}
+
+	if err := producer.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	if !writer.closed {
+		t.Error("Close() did not close the writer")
+	}
+}
+
+func TestDeadLetterProducerCopiesMessageAndAddsHeaders(t *testing.T) {
+	occurredAt := time.Date(2026, 12, 6, 12, 30, 0, 0, time.UTC)
+	writer := &testMessageWriter{}
+	producer := &DeadLetterProducer{
+		writer: writer,
+		topic:  "trip.commands.v1.dlq",
+		now:    func() time.Time { return occurredAt },
+	}
+	original := kafka.Message{
+		Topic:     "trip.commands.v1",
+		Partition: 3,
+		Offset:    17,
+		Key:       []byte("driver-123"),
+		Value:     []byte(`{"broken"`),
+		Headers:   []kafka.Header{{Key: "content-type", Value: []byte("application/json")}},
+	}
+	cause := errors.New("invalid command")
+
+	if err := producer.Publish(context.Background(), original, "invalid_command", cause); err != nil {
+		t.Fatalf("Publish() error = %v", err)
+	}
+	if len(writer.messages) != 1 {
+		t.Fatalf("message count = %d, want 1", len(writer.messages))
+	}
+	message := writer.messages[0]
+	if message.Topic != "trip.commands.v1.dlq" || string(message.Key) != string(original.Key) ||
+		string(message.Value) != string(original.Value) {
+		t.Fatalf("DLQ message = %#v, want original key/value on DLQ topic", message)
+	}
+
+	headers := make(map[string]string, len(message.Headers))
+	for _, header := range message.Headers {
+		headers[header.Key] = string(header.Value)
+	}
+	for key, want := range map[string]string{
+		"content-type":           "application/json",
+		"dlq.reason":             "invalid_command",
+		"dlq.error":              cause.Error(),
+		"dlq.original_topic":     original.Topic,
+		"dlq.original_partition": "3",
+		"dlq.original_offset":    "17",
+		"dlq.occurred_at":        occurredAt.Format(time.RFC3339Nano),
+	} {
+		if headers[key] != want {
+			t.Errorf("%s header = %q, want %q", key, headers[key], want)
+		}
+	}
+}

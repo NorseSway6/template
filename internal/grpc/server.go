@@ -4,14 +4,15 @@ import (
 	"fmt"
 	"log/slog"
 
-	tripv1 "github.com/NorseSway6/template.git/internal/generated/trip/v1"
-	"github.com/NorseSway6/template.git/internal/grpc/middleware"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/metric"
 	"google.golang.org/grpc"
 	health "google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/reflection"
+
+	tripv1 "github.com/NorseSway6/template.git/internal/generated/trip/v1"
+	"github.com/NorseSway6/template.git/internal/grpc/middleware"
 )
 
 // NewServer создает gRPC-сервер, регистрирует TripService, а также включает health checks и механизм рефлексии.

@@ -5,12 +5,13 @@ import (
 	"testing"
 	"time"
 
-	domaintrip "github.com/NorseSway6/template.git/internal/domain/trip"
-	tripv1 "github.com/NorseSway6/template.git/internal/generated/trip/v1"
-	"github.com/NorseSway6/template.git/internal/model"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	domaintrip "github.com/NorseSway6/template.git/internal/domain/trip"
+	tripv1 "github.com/NorseSway6/template.git/internal/generated/trip/v1"
+	"github.com/NorseSway6/template.git/internal/model"
 )
 
 func TestCreateTrip(t *testing.T) {

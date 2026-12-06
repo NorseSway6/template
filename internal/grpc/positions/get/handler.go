@@ -3,10 +3,11 @@ package get
 import (
 	"context"
 
+	"github.com/google/uuid"
+
 	dtrip "github.com/NorseSway6/template.git/internal/domain/trip"
 	tripv1 "github.com/NorseSway6/template.git/internal/generated/trip/v1"
 	"github.com/NorseSway6/template.git/internal/grpc/domainerror"
-	"github.com/google/uuid"
 )
 
 // Handler обрабатывает gRPC-запросы для получения маршрута поездки.

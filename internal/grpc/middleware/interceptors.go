@@ -7,7 +7,6 @@ import (
 	"runtime/debug"
 	"time"
 
-	"github.com/NorseSway6/template.git/internal/grpc/domainerror"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	otelcodes "go.opentelemetry.io/otel/codes"
@@ -17,6 +16,8 @@ import (
 	grpccodes "google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+
+	"github.com/NorseSway6/template.git/internal/grpc/domainerror"
 )
 
 // Recover перехватывает паники в gRPC-сервере и записывает подробности о них в лог.

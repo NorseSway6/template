@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/NorseSway6/template.git/internal/config"
+	tripcommands "github.com/NorseSway6/template.git/internal/consumer/tripcommands"
 	pushgateway "github.com/NorseSway6/template.git/internal/gateway/push"
 	grpcserver "github.com/NorseSway6/template.git/internal/grpc"
 	grpcpositioncreatehandler "github.com/NorseSway6/template.git/internal/grpc/positions/create"
@@ -29,6 +30,7 @@ import (
 	createhandler "github.com/NorseSway6/template.git/internal/http/trip/create"
 	finishhandler "github.com/NorseSway6/template.git/internal/http/trip/finish"
 	gethandler "github.com/NorseSway6/template.git/internal/http/trip/get"
+	kafkainfra "github.com/NorseSway6/template.git/internal/infra/kafka"
 	"github.com/NorseSway6/template.git/internal/infra/postgres"
 	"github.com/NorseSway6/template.git/internal/infra/postgres/transaction"
 	"github.com/NorseSway6/template.git/internal/infra/telemetry"
@@ -55,6 +57,8 @@ type Container struct {
 	positionScanner *positions.Scanner
 	positionPool    *positions.Pool
 	pushClient      *pushgateway.Client
+	tripEvents      *kafkainfra.TripCompletedProducer
+	tripCommands    *tripcommands.Consumer
 	positionMetrics *telemetry.PositionMetrics
 	shutdownOTel    func(context.Context) error
 }
@@ -98,7 +102,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger, shutdownOT
 		_ = positionMetrics.Shutdown()
 		return nil, fmt.Errorf("create position queue: %w", err)
 	}
-	pushClient, err := pushgateway.New(cfg.PushHTTPUrl, cfg.PushRequestTimeout)
+	pushClient, err := pushgateway.New(cfg.PushGRPCAddr, cfg.PushRequestTimeout)
 	if err != nil {
 		positionQueue.Close()
 		pool.Close()
@@ -110,19 +114,19 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger, shutdownOT
 		cfg.PushRequestTimeout, positionMetrics, logger, nil,
 	)
 	if err != nil {
-		pushClient.Close()
+		pushCloseErr := pushClient.Close()
 		positionQueue.Close()
 		pool.Close()
 		_ = positionMetrics.Shutdown()
-		return nil, fmt.Errorf("create position worker pool: %w", err)
+		return nil, errors.Join(fmt.Errorf("create position worker pool: %w", err), pushCloseErr)
 	}
 	ticker, err := positions.NewTicker(cfg.PositionCheckInterval)
 	if err != nil {
-		pushClient.Close()
+		pushCloseErr := pushClient.Close()
 		positionQueue.Close()
 		pool.Close()
 		_ = positionMetrics.Shutdown()
-		return nil, fmt.Errorf("create position scanner ticker: %w", err)
+		return nil, errors.Join(fmt.Errorf("create position scanner ticker: %w", err), pushCloseErr)
 	}
 	positionScanner, err := positions.NewScanner(
 		tripRepo, positionQueue, ticker, cfg.PositionStaleAfter,
@@ -130,11 +134,33 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger, shutdownOT
 	)
 	if err != nil {
 		ticker.Stop()
-		pushClient.Close()
+		pushCloseErr := pushClient.Close()
 		positionQueue.Close()
 		pool.Close()
 		_ = positionMetrics.Shutdown()
-		return nil, fmt.Errorf("create position scanner: %w", err)
+		return nil, errors.Join(fmt.Errorf("create position scanner: %w", err), pushCloseErr)
+	}
+
+	tripEvents, err := kafkainfra.NewTripCompletedProducer(cfg.BrokerBrokers, cfg.TripEventsTopic)
+	if err != nil {
+		positionScanner.Stop()
+		ticker.Stop()
+		pushCloseErr := pushClient.Close()
+		positionQueue.Close()
+		pool.Close()
+		_ = positionMetrics.Shutdown()
+		return nil, errors.Join(fmt.Errorf("create trip events producer: %w", err), pushCloseErr)
+	}
+	commandMetrics, err := telemetry.NewCommandMetrics()
+	if err != nil {
+		positionScanner.Stop()
+		ticker.Stop()
+		pushCloseErr := pushClient.Close()
+		eventsCloseErr := tripEvents.Close()
+		positionQueue.Close()
+		pool.Close()
+		_ = positionMetrics.Shutdown()
+		return nil, errors.Join(fmt.Errorf("create command metrics: %w", err), pushCloseErr, eventsCloseErr)
 	}
 
 	now := func() time.Time { return time.Now().UTC() }
@@ -142,9 +168,46 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger, shutdownOT
 	// usecase
 	createUC := createuc.New(tripRepo, tx, now, uuid.NewString, tripMetrics, logger)
 	getUC := getuc.New(tripRepo)
-	finishUC := finishuc.New(tripRepo, tx, now, tripMetrics, logger)
+	finishUC := finishuc.New(tripRepo, tx, now, tripMetrics, tripEvents, logger)
 	createPositionUC := positioncreateuc.New(tripRepo, tx, now, positionMetrics)
 	getPositionsUC := positiongetuc.New(tripRepo)
+	commandReader, err := kafkainfra.NewCommandReader(cfg.BrokerBrokers, cfg.TripCommandsTopic, cfg.ConsumerGroup)
+	if err != nil {
+		positionScanner.Stop()
+		ticker.Stop()
+		pushCloseErr := pushClient.Close()
+		eventsCloseErr := tripEvents.Close()
+		positionQueue.Close()
+		pool.Close()
+		_ = positionMetrics.Shutdown()
+		return nil, errors.Join(fmt.Errorf("create trip commands reader: %w", err), pushCloseErr, eventsCloseErr)
+	}
+	dlqProducer, err := kafkainfra.NewDeadLetterProducer(cfg.BrokerBrokers, cfg.TripCommandsDLQTopic)
+	if err != nil {
+		readerCloseErr := commandReader.Close()
+		positionScanner.Stop()
+		ticker.Stop()
+		pushCloseErr := pushClient.Close()
+		eventsCloseErr := tripEvents.Close()
+		positionQueue.Close()
+		pool.Close()
+		_ = positionMetrics.Shutdown()
+		return nil, errors.Join(fmt.Errorf("create trip commands DLQ producer: %w", err), readerCloseErr, pushCloseErr, eventsCloseErr)
+	}
+	commandConsumer, err := tripcommands.New(
+		commandReader, dlqProducer, createUC, commandMetrics, cfg.ShutdownTimeout, logger,
+	)
+	if err != nil {
+		commandCloseErr := errors.Join(commandReader.Close(), dlqProducer.Close())
+		positionScanner.Stop()
+		ticker.Stop()
+		pushCloseErr := pushClient.Close()
+		eventsCloseErr := tripEvents.Close()
+		positionQueue.Close()
+		pool.Close()
+		_ = positionMetrics.Shutdown()
+		return nil, errors.Join(fmt.Errorf("create trip commands consumer: %w", err), commandCloseErr, pushCloseErr, eventsCloseErr)
+	}
 
 	// gRPc
 	grpcService := grpcserver.NewTripService(
@@ -158,11 +221,13 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger, shutdownOT
 	if err != nil {
 		positionScanner.Stop()
 		ticker.Stop()
-		pushClient.Close()
+		pushCloseErr := pushClient.Close()
+		eventsCloseErr := tripEvents.Close()
+		commandCloseErr := commandConsumer.Close()
 		positionQueue.Close()
 		pool.Close()
 		_ = positionMetrics.Shutdown()
-		return nil, fmt.Errorf("create gRPC server: %w", err)
+		return nil, errors.Join(fmt.Errorf("create gRPC server: %w", err), pushCloseErr, eventsCloseErr, commandCloseErr)
 	}
 
 	// HTTP
@@ -187,6 +252,8 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger, shutdownOT
 		positionScanner: positionScanner,
 		positionPool:    positionPool,
 		pushClient:      pushClient,
+		tripEvents:      tripEvents,
+		tripCommands:    commandConsumer,
 		grpcServer:      grpcSrv,
 		positionMetrics: positionMetrics,
 		server: &http.Server{
@@ -213,6 +280,8 @@ func (c *Container) Run(ctx context.Context) error {
 	defer cancelScanner()
 	workersCtx, cancelWorkers := context.WithCancel(serviceCtx)
 	defer cancelWorkers()
+	commandsCtx, cancelCommands := context.WithCancel(serviceCtx)
+	defer cancelCommands()
 
 	scannerDone := make(chan struct{})
 	go func() {
@@ -225,7 +294,15 @@ func (c *Container) Run(ctx context.Context) error {
 		c.positionPool.Run(workersCtx)
 	}()
 
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 3)
+	commandsDone := make(chan struct{})
+	go func() {
+		defer close(commandsDone)
+		if err := c.tripCommands.Run(commandsCtx); err != nil {
+			errCh <- fmt.Errorf("trip commands consumer: %w", err)
+		}
+	}()
+
 	go func() {
 		if err := c.server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
@@ -247,6 +324,14 @@ func (c *Container) Run(ctx context.Context) error {
 	shutdownCtx, cancel := context.WithTimeout(serviceCtx, c.cfg.ShutdownTimeout)
 	c.shutdownCtx = shutdownCtx
 	c.cancelShutdown = cancel
+
+	cancelCommands()
+	var commandsErr error
+	select {
+	case <-commandsDone:
+	case <-shutdownCtx.Done():
+		commandsErr = fmt.Errorf("stop trip commands consumer: %w", shutdownCtx.Err())
+	}
 
 	shutdownErr := c.server.Shutdown(shutdownCtx)
 	if shutdownErr != nil {
@@ -294,7 +379,7 @@ func (c *Container) Run(ctx context.Context) error {
 		poolErr = fmt.Errorf("drain position worker pool: %w", shutdownCtx.Err())
 	}
 
-	return errors.Join(runErr, shutdownErr, grpcShutdownErr, scannerErr, poolErr)
+	return errors.Join(runErr, shutdownErr, grpcShutdownErr, scannerErr, poolErr, commandsErr)
 }
 
 // Close освобождает ресурсы.
@@ -305,11 +390,13 @@ func (c *Container) Close() error {
 	ctx := c.shutdownCtx
 	c.positionScanner.Stop()
 	c.positionQueue.Close()
-	c.pushClient.Close()
+	pushCloseErr := c.pushClient.Close()
+	eventsCloseErr := c.tripEvents.Close()
+	commandsCloseErr := c.tripCommands.Close()
 	defer c.cancelShutdown()
 	if ctx.Err() != nil {
 		err := fmt.Errorf("shutdown deadline exceeded; forcing process exit: %w", ctx.Err())
-		return errors.Join(err, c.positionMetrics.Shutdown(), c.shutdownOTel(ctx))
+		return errors.Join(err, pushCloseErr, eventsCloseErr, commandsCloseErr, c.positionMetrics.Shutdown(), c.shutdownOTel(ctx))
 	}
 
 	poolClosed := make(chan struct{})
@@ -321,8 +408,8 @@ func (c *Container) Close() error {
 	case <-poolClosed:
 	case <-ctx.Done():
 		err := fmt.Errorf("close database pool: %w", ctx.Err())
-		return errors.Join(err, c.positionMetrics.Shutdown(), c.shutdownOTel(ctx))
+		return errors.Join(err, pushCloseErr, eventsCloseErr, commandsCloseErr, c.positionMetrics.Shutdown(), c.shutdownOTel(ctx))
 	}
 
-	return errors.Join(c.positionMetrics.Shutdown(), c.shutdownOTel(ctx))
+	return errors.Join(pushCloseErr, eventsCloseErr, commandsCloseErr, c.positionMetrics.Shutdown(), c.shutdownOTel(ctx))
 }
