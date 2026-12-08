@@ -42,12 +42,12 @@ func (h *Handler) AddPosition(ctx context.Context, req *tripv1.AddPositionReques
 	if err != nil {
 		return nil, domainerror.WriteError(ctx, err)
 	}
-	h.cancel.Cancel(req.TripId)
 
 	result, err := toProto(p)
 	if err != nil {
 		return nil, domainerror.WriteError(ctx, err)
 	}
+	h.cancel.Cancel(req.TripId)
 
 	return result, nil
 }

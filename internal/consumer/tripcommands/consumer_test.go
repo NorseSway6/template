@@ -250,6 +250,50 @@ func TestConsumerSendsInvalidCommandToDLQBeforeCommit(t *testing.T) {
 	}
 }
 
+func TestConsumerContinuesPartitionAfterSendingInvalidCommandToDLQ(t *testing.T) {
+	invalidMessage := kafka.Message{
+		Topic:     testCommandsTopic,
+		Partition: 1,
+		Offset:    20,
+		Value:     []byte(`{`),
+	}
+	validMessage := kafka.Message{
+		Topic:     testCommandsTopic,
+		Partition: 1,
+		Offset:    21,
+		Value:     []byte(validCommand),
+	}
+	reader := newTestReader(invalidMessage, validMessage)
+	processed := make(chan struct{}, 1)
+	consumer := newTestConsumer(t, reader, newTestDLQ(), testUsecase{
+		do: func(context.Context, model.CreateTripInput, string) (*domaintrip.Trip, bool, error) {
+			processed <- struct{}{}
+			return &domaintrip.Trip{ID: "trip-123"}, false, nil
+		},
+	}, &testMetrics{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- consumer.Run(ctx) }()
+
+	if got := waitForMessage(t, reader.commits); got.Offset != invalidMessage.Offset {
+		t.Fatalf("first committed offset = %d, want %d", got.Offset, invalidMessage.Offset)
+	}
+	select {
+	case <-processed:
+	case <-time.After(time.Second):
+		t.Fatal("valid command after DLQ message was not processed")
+	}
+	if got := waitForMessage(t, reader.commits); got.Offset != validMessage.Offset {
+		t.Errorf("second committed offset = %d, want %d", got.Offset, validMessage.Offset)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+}
+
 func TestConsumerCommitsDuplicateDeliveryAndRecordsMetric(t *testing.T) {
 	message := kafka.Message{
 		Topic:     testCommandsTopic,

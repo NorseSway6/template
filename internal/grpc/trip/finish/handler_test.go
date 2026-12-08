@@ -67,6 +67,18 @@ func TestFinishTrip(t *testing.T) {
 		}
 	})
 
+	t.Run("maps completed trip", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		uc := NewMockusecase(ctrl)
+		uc.EXPECT().Do(gomock.Any(), tripID).Return(nil, domaintrip.ErrTripCompleted)
+
+		_, err := New(uc).FinishTrip(context.Background(), &tripv1.FinishTripRequest{TripId: tripID})
+		if status.Code(err) != codes.FailedPrecondition {
+			t.Fatalf("status code = %s, want %s", status.Code(err), codes.FailedPrecondition)
+		}
+	})
+
 	t.Run("maps empty result to internal", func(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)

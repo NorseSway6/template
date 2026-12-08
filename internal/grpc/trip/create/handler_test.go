@@ -91,4 +91,16 @@ func TestCreateTrip(t *testing.T) {
 			t.Fatalf("status code = %s, want %s", status.Code(err), codes.AlreadyExists)
 		}
 	})
+
+	t.Run("maps empty result to internal", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		uc := NewMockusecase(ctrl)
+		uc.EXPECT().Do(gomock.Any(), gomock.Any()).Return(nil, nil)
+
+		_, err := New(uc).CreateTrip(context.Background(), request)
+		if status.Code(err) != codes.Internal {
+			t.Fatalf("status code = %s, want %s", status.Code(err), codes.Internal)
+		}
+	})
 }

@@ -100,4 +100,30 @@ func TestAddPosition(t *testing.T) {
 			t.Fatalf("status code = %s, want %s", status.Code(err), codes.FailedPrecondition)
 		}
 	})
+
+	t.Run("maps missing trip", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		uc := NewMockusecase(ctrl)
+		cancel := NewMockqueueCanceller(ctrl)
+		uc.EXPECT().Do(gomock.Any(), gomock.Any()).Return(nil, domaintrip.ErrTripNotFound)
+
+		_, err := New(uc, cancel).AddPosition(context.Background(), request)
+		if status.Code(err) != codes.NotFound {
+			t.Fatalf("status code = %s, want %s", status.Code(err), codes.NotFound)
+		}
+	})
+
+	t.Run("maps empty result to internal", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		uc := NewMockusecase(ctrl)
+		cancel := NewMockqueueCanceller(ctrl)
+		uc.EXPECT().Do(gomock.Any(), gomock.Any()).Return(nil, nil)
+
+		_, err := New(uc, cancel).AddPosition(context.Background(), request)
+		if status.Code(err) != codes.Internal {
+			t.Fatalf("status code = %s, want %s", status.Code(err), codes.Internal)
+		}
+	})
 }
