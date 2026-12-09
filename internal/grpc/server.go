@@ -36,6 +36,9 @@ func NewServer(service tripService, logger *slog.Logger) (*grpc.Server, error) {
 		middleware.Tracing(),
 		middleware.Logging(logger),
 		middleware.Metrics(requests, duration),
+	), grpc.ChainStreamInterceptor(
+		middleware.RecoverStream(logger),
+		middleware.TracingStream(),
 	))
 	tripv1.RegisterTripServiceServer(server, service)
 

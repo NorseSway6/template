@@ -4,6 +4,7 @@ import (
 	"context"
 
 	tripv1 "github.com/NorseSway6/template.git/internal/generated/trip/v1"
+	"google.golang.org/grpc"
 )
 
 type tripService interface {
@@ -29,5 +30,9 @@ type (
 
 	listPositionsHandler interface {
 		ListPositions(context.Context, *tripv1.ListPositionsRequest) (*tripv1.ListPositionsResponse, error)
+	}
+
+	watchTripPositionsHandler interface {
+		WatchTripPositions(*tripv1.WatchTripPositionsRequest, grpc.ServerStreamingServer[tripv1.Position]) error
 	}
 )

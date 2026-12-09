@@ -9,6 +9,10 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/segmentio/kafka-go"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/NorseSway6/template.git/internal/domain/trip"
 )
@@ -111,6 +115,50 @@ func TestPublishTripCompletedWritesExpectedMessage(t *testing.T) {
 	}
 	if headers["content-type"] != "application/json" {
 		t.Errorf("content-type header = %q, want application/json", headers["content-type"])
+	}
+}
+
+func TestPublishTripCompletedPropagatesW3CTraceContext(t *testing.T) {
+	previousProvider := otel.GetTracerProvider()
+	previousPropagator := otel.GetTextMapPropagator()
+	provider := sdktrace.NewTracerProvider()
+	otel.SetTracerProvider(provider)
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previousProvider)
+		otel.SetTextMapPropagator(previousPropagator)
+		_ = provider.Shutdown(context.Background())
+	})
+
+	parent := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    trace.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+		SpanID:     trace.SpanID{1, 2, 3, 4, 5, 6, 7, 8},
+		TraceFlags: trace.FlagsSampled,
+		Remote:     true,
+	})
+	parentCtx := trace.ContextWithRemoteSpanContext(context.Background(), parent)
+	writer := &testMessageWriter{}
+	producer := &TripCompletedProducer{writer: writer, topic: testTripEventsTopic, now: time.Now}
+	finishedAt := time.Now()
+	if err := producer.PublishTripCompleted(parentCtx, &trip.Trip{
+		ID: testTripID, StartedAt: finishedAt, FinishedAt: &finishedAt,
+	}); err != nil {
+		t.Fatalf("PublishTripCompleted() error = %v", err)
+	}
+
+	carrier := propagation.MapCarrier{}
+	for _, header := range writer.messages[0].Headers {
+		carrier[header.Key] = string(header.Value)
+	}
+	extracted := trace.SpanContextFromContext(otel.GetTextMapPropagator().Extract(context.Background(), carrier))
+	if !extracted.IsValid() {
+		t.Fatal("published Kafka message has no valid W3C trace context")
+	}
+	if extracted.TraceID() != parent.TraceID() {
+		t.Errorf("published trace ID = %s, want parent trace ID %s", extracted.TraceID(), parent.TraceID())
+	}
+	if extracted.SpanID() == parent.SpanID() {
+		t.Error("publish span was not propagated as the message parent")
 	}
 }
 

@@ -14,6 +14,7 @@ type Usecase struct {
 	tx      txManager
 	metrics metrics
 	events  eventPublisher
+	streams positionStreamCloser
 	logger  *slog.Logger
 	now     func() time.Time
 }
@@ -26,8 +27,16 @@ func New(
 	metrics metrics,
 	events eventPublisher,
 	logger *slog.Logger,
+	streams ...positionStreamCloser,
 ) *Usecase {
-	return &Usecase{repo: repo, tx: txManager, now: now, metrics: metrics, events: events, logger: logger}
+	var streamCloser positionStreamCloser
+	if len(streams) > 0 {
+		streamCloser = streams[0]
+	}
+	return &Usecase{
+		repo: repo, tx: txManager, now: now, metrics: metrics,
+		events: events, streams: streamCloser, logger: logger,
+	}
 }
 
 // Do завершает поездку указанного tripID.
@@ -53,6 +62,9 @@ func (u *Usecase) Do(ctx context.Context, tripID string) (*trip.Trip, error) {
 	})
 
 	if err == nil {
+		if u.streams != nil {
+			u.streams.CloseTrip(tripID)
+		}
 		u.metrics.TripCompleted(ctx)
 		u.logger.InfoContext(ctx, "trip completed",
 			"event", "trip.completed",

@@ -4,16 +4,18 @@ import (
 	"context"
 
 	tripv1 "github.com/NorseSway6/template.git/internal/generated/trip/v1"
+	"google.golang.org/grpc"
 )
 
 // tripServiceImpl представляет реализацию gRPC-сервиса для работы с поездками.
 type tripServiceImpl struct {
 	tripv1.UnimplementedTripServiceServer
-	createTrip    createTripHandler
-	getTrip       getTripHandler
-	finishTrip    finishTripHandler
-	addPosition   addPositionHandler
-	listPositions listPositionsHandler
+	createTrip     createTripHandler
+	getTrip        getTripHandler
+	finishTrip     finishTripHandler
+	addPosition    addPositionHandler
+	listPositions  listPositionsHandler
+	watchPositions watchTripPositionsHandler
 }
 
 // NewTripService создает новый экземпляр tripService с предоставленными обработчиками.
@@ -23,13 +25,15 @@ func NewTripService(
 	finishTrip finishTripHandler,
 	addPosition addPositionHandler,
 	listPositions listPositionsHandler,
+	watchPositions watchTripPositionsHandler,
 ) tripService {
 	return &tripServiceImpl{
-		createTrip:    createTrip,
-		getTrip:       getTrip,
-		finishTrip:    finishTrip,
-		addPosition:   addPosition,
-		listPositions: listPositions,
+		createTrip:     createTrip,
+		getTrip:        getTrip,
+		finishTrip:     finishTrip,
+		addPosition:    addPosition,
+		listPositions:  listPositions,
+		watchPositions: watchPositions,
 	}
 }
 
@@ -56,6 +60,14 @@ func (s *tripServiceImpl) AddPosition(ctx context.Context, req *tripv1.AddPositi
 // ListPositions обрабатывает запрос на получение списка позиций для поездки.
 func (s *tripServiceImpl) ListPositions(ctx context.Context, req *tripv1.ListPositionsRequest) (*tripv1.ListPositionsResponse, error) {
 	return s.listPositions.ListPositions(ctx, req)
+}
+
+// WatchTripPositions передает подписчику новые координаты поездки.
+func (s *tripServiceImpl) WatchTripPositions(
+	req *tripv1.WatchTripPositionsRequest,
+	stream grpc.ServerStreamingServer[tripv1.Position],
+) error {
+	return s.watchPositions.WatchTripPositions(req, stream)
 }
 
 var _ tripService = (*tripServiceImpl)(nil)

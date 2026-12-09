@@ -94,15 +94,19 @@ func (p *TripCompletedProducer) PublishTripCompleted(ctx context.Context, finish
 		return fmt.Errorf("marshal trip completed event: %w", err)
 	}
 
-	err = p.writer.WriteMessages(ctx, kafka.Message{
+	publishCtx, span := startPublishSpan(ctx, p.topic)
+	defer func() { endPublishSpan(span, err) }()
+	headers := []kafka.Header{
+		{Key: "event_type", Value: []byte(tripCompletedEventType)},
+		{Key: "event_id", Value: []byte(eventID)},
+		{Key: "content-type", Value: []byte("application/json")},
+	}
+	headers = injectTraceHeaders(publishCtx, headers)
+	err = p.writer.WriteMessages(publishCtx, kafka.Message{
 		Topic: p.topic,
 		Key:   []byte(finishedTrip.ID),
 		Value: value,
-		Headers: []kafka.Header{
-			{Key: "event_type", Value: []byte(tripCompletedEventType)},
-			{Key: "event_id", Value: []byte(eventID)},
-			{Key: "content-type", Value: []byte("application/json")},
-		},
+		Headers: headers,
 	})
 	if err != nil {
 		return fmt.Errorf("write trip completed event to Kafka: %w", err)

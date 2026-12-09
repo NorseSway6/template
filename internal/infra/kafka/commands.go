@@ -81,8 +81,13 @@ func (p *DeadLetterProducer) Publish(ctx context.Context, original kafka.Message
 		kafka.Header{Key: "dlq.original_offset", Value: []byte(fmt.Sprint(original.Offset))},
 		kafka.Header{Key: "dlq.occurred_at", Value: []byte(p.now().UTC().Format(time.RFC3339Nano))},
 	)
-	if err := p.writer.WriteMessages(ctx, message); err != nil {
-		return fmt.Errorf("write command to DLQ: %w", err)
+	publishCtx, span := startPublishSpan(ctx, p.topic)
+	var publishErr error
+	defer func() { endPublishSpan(span, publishErr) }()
+	message.Headers = injectTraceHeaders(publishCtx, message.Headers)
+	publishErr = p.writer.WriteMessages(publishCtx, message)
+	if publishErr != nil {
+		return fmt.Errorf("write command to DLQ: %w", publishErr)
 	}
 	return nil
 }

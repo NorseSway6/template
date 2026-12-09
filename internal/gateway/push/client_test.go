@@ -7,8 +7,13 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	pushv1 "github.com/NorseSway6/template.git/internal/generated/push/v1"
@@ -69,6 +74,59 @@ func TestRequestPositionSendsExpectedPush(t *testing.T) {
 
 	if err := client.RequestPosition(context.Background(), "trip-123", driverID); err != nil {
 		t.Fatalf("RequestPosition() error = %v", err)
+	}
+}
+
+func TestRequestPositionPropagatesW3CTraceContext(t *testing.T) {
+	previousProvider := otel.GetTracerProvider()
+	previousPropagator := otel.GetTextMapPropagator()
+	provider := sdktrace.NewTracerProvider()
+	otel.SetTracerProvider(provider)
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previousProvider)
+		otel.SetTextMapPropagator(previousPropagator)
+		_ = provider.Shutdown(context.Background())
+	})
+
+	parent := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    trace.TraceID{1, 3, 5, 7, 9, 11, 13, 15, 2, 4, 6, 8, 10, 12, 14, 16},
+		SpanID:     trace.SpanID{2, 4, 6, 8, 10, 12, 14, 16},
+		TraceFlags: trace.FlagsSampled,
+		Remote:     true,
+	})
+	received := make(chan metadata.MD, 1)
+	server := &testPushServer{
+		sendPush: func(ctx context.Context, _ *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+			md, _ := metadata.FromIncomingContext(ctx)
+			received <- md
+			return &pushv1.SendPushResponse{}, nil
+		},
+	}
+	client, err := New(startPushServer(t, server), time.Second)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	ctx := trace.ContextWithRemoteSpanContext(context.Background(), parent)
+	if err := client.RequestPosition(ctx, "trip-123", uuid.NewString()); err != nil {
+		t.Fatalf("RequestPosition() error = %v", err)
+	}
+	md := <-received
+	carrier := propagation.MapCarrier{}
+	if traceparent := md.Get("traceparent"); len(traceparent) > 0 {
+		carrier["traceparent"] = traceparent[0]
+	}
+	propagated := trace.SpanContextFromContext(otel.GetTextMapPropagator().Extract(context.Background(), carrier))
+	if !propagated.IsValid() {
+		t.Fatal("gRPC request has no valid W3C trace context")
+	}
+	if propagated.TraceID() != parent.TraceID() {
+		t.Errorf("gRPC trace ID = %s, want parent trace ID %s", propagated.TraceID(), parent.TraceID())
+	}
+	if propagated.SpanID() == parent.SpanID() {
+		t.Error("gRPC client span was not propagated as the request parent")
 	}
 }
 

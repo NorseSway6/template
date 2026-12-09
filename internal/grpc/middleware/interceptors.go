@@ -20,6 +20,15 @@ import (
 	"github.com/NorseSway6/template.git/internal/grpc/domainerror"
 )
 
+// metadataCarrier представляет обертку над metadata.MD, которая реализует интерфейс TextMapCarrier для OpenTelemetry.
+type metadataCarrier metadata.MD
+
+// serverStreamContext представляет собой обертку над grpc.ServerStream, которая позволяет изменять контекст.
+type serverStreamContext struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
 // Recover перехватывает паники в gRPC-сервере и записывает подробности о них в лог.
 func Recover(logger *slog.Logger) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
@@ -61,6 +70,55 @@ func Tracing() grpc.UnaryServerInterceptor {
 	}
 }
 
+// RecoverStream перехватывает паники в server-streaming gRPC-методах.
+func RecoverStream(logger *slog.Logger) grpc.StreamServerInterceptor {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return func(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				logger.ErrorContext(stream.Context(), "gRPC stream panic recovered",
+					"method", info.FullMethod,
+					"panic_type", fmt.Sprintf("%T", recovered),
+					"stack", string(debug.Stack()),
+				)
+				err = status.Error(grpccodes.Internal, "internal server error")
+			}
+		}()
+		return handler(srv, stream)
+	}
+}
+
+// TracingStream добавляет W3C tracing к server-streaming gRPC-методам.
+func TracingStream() grpc.StreamServerInterceptor {
+	tracer := otel.Tracer("tripgo/grpc")
+	return func(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		ctx := stream.Context()
+		if incoming, ok := metadata.FromIncomingContext(ctx); ok {
+			ctx = otel.GetTextMapPropagator().Extract(ctx, metadataCarrier(incoming))
+		}
+		ctx, span := tracer.Start(ctx, info.FullMethod, trace.WithSpanKind(trace.SpanKindServer))
+		defer span.End()
+		span.SetAttributes(
+			attribute.String("rpc.system", "grpc"),
+			attribute.String("rpc.method", info.FullMethod),
+		)
+
+		err := handler(srv, &serverStreamContext{ServerStream: stream, ctx: ctx})
+		span.SetAttributes(attribute.String("rpc.grpc.status_code", status.Code(err).String()))
+		if err != nil {
+			span.SetStatus(otelcodes.Error, status.Code(err).String())
+		}
+		return err
+	}
+}
+
+// Context возвращает контекст, связанный с server-streaming gRPC-методом.
+func (s *serverStreamContext) Context() context.Context {
+	return s.ctx
+}
+
 // Metrics собирает метрики OpenTelemetry для gRPC-сервера.
 func Metrics(requests metric.Int64Counter, duration metric.Float64Histogram) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
@@ -91,9 +149,6 @@ func Logging(logger *slog.Logger) grpc.UnaryServerInterceptor {
 		return resp, err
 	}
 }
-
-// metadataCarrier представляет обертку над metadata.MD, которая реализует интерфейс TextMapCarrier для OpenTelemetry.
-type metadataCarrier metadata.MD
 
 // Get возвращает первое значение для данного ключа из metadata.MD.
 func (c metadataCarrier) Get(key string) string {

@@ -119,6 +119,8 @@ make test
 - Реализован DLQ для необрабатываемых сообщений
 - Добавлены новые метрики
 - Добавлены новые тесты на конкурентность
+- Добавлена сквозная трассировка через gRPC и Kafka (\*)
+- Реализована подписка на координаты поездки (\*)
 
 ## gRPC и Kafka
 
@@ -126,15 +128,25 @@ make test
 
 Сервис TripService доступен по `GRPC_ADDR`. HTTP API продолжает работать, оба транспорта используют одни usecase.
 
-| Метод                                                                 | Назначение               |
-| --------------------------------------------------------------------- | ------------------------ |
-| `CreateTrip(CreateTripRequest) returns (Trip)`                        | Создать поездку          |
-| `GetTrip(GetTripRequest) returns (Trip)`                              | Получить поездку         |
-| `FinishTrip(FinishTripRequest) returns (Trip)`                        | Завершить поездку        |
-| `AddPosition(AddPositionRequest) returns (Position)`                  | Сохранить координату     |
-| `ListPositions(ListPositionsRequest) returns (ListPositionsResponse)` | Получить маршрут поездки |
+| Метод                                                                     | Назначение                        |
+| ------------------------------------------------------------------------- | --------------------------------- |
+| `CreateTrip(CreateTripRequest) returns (Trip)`                            | Создать поездку                   |
+| `GetTrip(GetTripRequest) returns (Trip)`                                  | Получить поездку                  |
+| `FinishTrip(FinishTripRequest) returns (Trip)`                            | Завершить поездку                 |
+| `AddPosition(AddPositionRequest) returns (Position)`                      | Сохранить координату              |
+| `ListPositions(ListPositionsRequest) returns (ListPositionsResponse)`     | Получить маршрут поездки          |
+| `WatchTripPositions(WatchTripPositionsRequest) returns (stream Position)` | Получать новые координаты потоком |
 
-### gRPC оошибки
+`WatchTripPositions` отправляет каждую сохраненную координату всем активным
+подписчикам поездки. Поток закрывается после завершения поездки или остановки
+сервиса. Если буфер конкретного подписчика переполнен, то его соединение
+завершается со статусом `RESOURCE_EXHAUSTED`.
+
+Для сквозной трассировки сервис передает W3C TraceContext в gRPC metadata и в
+Kafka headers (`traceparent`/`tracestate`). Kafka producer создает span
+`publish`, а consumer продолжает trace из заголовков входного сообщения.
+
+### gRPC ошибки
 
 | Причина                                         | gRPC status           |
 | ----------------------------------------------- | --------------------- |
@@ -190,16 +202,32 @@ cmd/
   service/main.go             читает конфиг, собирает контейнер, запускает, ждёт сигнала
 internal/
   config/                     разбор и валидация env
+  consumer/
   container/                  создаёт все зависимости и связывает их между собой
   domain/                     доменные правила, ничего не знает про инфраструктуру
     trip/                     поездка: статусы и переходы, правила, ошибки домена
   model/                      структуры, которые ходят между слоями
+  positionstream/             подписка на координаты поездки
   usecase/
     trip/
       create/                 usecase.go, contract.go, usecase_test.go, mocks_test.go
       get/
       finish/
+  grpc/                       транспорт, пакет на ручку, server.go, contract.go
+    trip/
+      create/                 handler.go, contract.go, convert.go, mocks_test.go
+      get/
+      watch/
+    trip/
+      create/                 handler.go, contract.go, convert.go, mocks_test.go
+      get/
+      finish/
+    domainerror/              маппинг доменной ошибки в gRPC-ответ, одно место
+    middleware/
   http/                       транспорт, пакет на ручку, server.go, contract.go
+    positions/
+      create/                 handler.go, contract.go, convert.go, mocks_test.go
+      get/
     trip/
       create/                 handler.go, contract.go, convert.go, mocks_test.go
       get/
@@ -212,6 +240,7 @@ internal/
     postgres/                 пул pgx
       transaction/            менеджер транзакций
     telemetry/                инициализация OpenTelemetry и slog
+    kafka/                    продюсер
   generated/                  сгенерированный по OpenAPI код
   worker/
     positions/                сканер, очередь и воркеры

@@ -19,6 +19,7 @@ import (
 	grpcserver "github.com/NorseSway6/template.git/internal/grpc"
 	grpcpositioncreatehandler "github.com/NorseSway6/template.git/internal/grpc/positions/create"
 	grpcpositiongethandler "github.com/NorseSway6/template.git/internal/grpc/positions/get"
+	grpcwatchpositions "github.com/NorseSway6/template.git/internal/grpc/positions/watch"
 	grpccreatehandler "github.com/NorseSway6/template.git/internal/grpc/trip/create"
 	grpcfinishhandler "github.com/NorseSway6/template.git/internal/grpc/trip/finish"
 	grpcgethandler "github.com/NorseSway6/template.git/internal/grpc/trip/get"
@@ -34,6 +35,7 @@ import (
 	"github.com/NorseSway6/template.git/internal/infra/postgres"
 	"github.com/NorseSway6/template.git/internal/infra/postgres/transaction"
 	"github.com/NorseSway6/template.git/internal/infra/telemetry"
+	"github.com/NorseSway6/template.git/internal/positionstream"
 	idemrepo "github.com/NorseSway6/template.git/internal/repository/idempotency"
 	triprepo "github.com/NorseSway6/template.git/internal/repository/trip"
 	positioncreateuc "github.com/NorseSway6/template.git/internal/usecase/positions/create"
@@ -59,6 +61,7 @@ type Container struct {
 	pushClient      *pushgateway.Client
 	tripEvents      *kafkainfra.TripCompletedProducer
 	tripCommands    *tripcommands.Consumer
+	positionStreams *positionstream.Hub
 	positionMetrics *telemetry.PositionMetrics
 	shutdownOTel    func(context.Context) error
 }
@@ -164,12 +167,13 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger, shutdownOT
 	}
 
 	now := func() time.Time { return time.Now().UTC() }
+	positionStreams := positionstream.New()
 
 	// usecase
 	createUC := createuc.New(tripRepo, tx, now, uuid.NewString, tripMetrics, logger)
 	getUC := getuc.New(tripRepo)
-	finishUC := finishuc.New(tripRepo, tx, now, tripMetrics, tripEvents, logger)
-	createPositionUC := positioncreateuc.New(tripRepo, tx, now, positionMetrics)
+	finishUC := finishuc.New(tripRepo, tx, now, tripMetrics, tripEvents, logger, positionStreams)
+	createPositionUC := positioncreateuc.New(tripRepo, tx, now, positionMetrics, positionStreams)
 	getPositionsUC := positiongetuc.New(tripRepo)
 	commandReader, err := kafkainfra.NewCommandReader(cfg.BrokerBrokers, cfg.TripCommandsTopic, cfg.ConsumerGroup)
 	if err != nil {
@@ -216,9 +220,11 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger, shutdownOT
 		grpcfinishhandler.New(finishUC),
 		grpcpositioncreatehandler.New(createPositionUC, positionQueue),
 		grpcpositiongethandler.New(getPositionsUC),
+		grpcwatchpositions.New(getUC, positionStreams),
 	)
 	grpcSrv, err := grpcserver.NewServer(grpcService, logger)
 	if err != nil {
+		positionStreams.Close()
 		positionScanner.Stop()
 		ticker.Stop()
 		pushCloseErr := pushClient.Close()
@@ -254,6 +260,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger, shutdownOT
 		pushClient:      pushClient,
 		tripEvents:      tripEvents,
 		tripCommands:    commandConsumer,
+		positionStreams: positionStreams,
 		grpcServer:      grpcSrv,
 		positionMetrics: positionMetrics,
 		server: &http.Server{
@@ -326,6 +333,7 @@ func (c *Container) Run(ctx context.Context) error {
 	c.cancelShutdown = cancel
 
 	cancelCommands()
+	c.positionStreams.Close()
 	var commandsErr error
 	select {
 	case <-commandsDone:
@@ -360,6 +368,7 @@ func (c *Container) Run(ctx context.Context) error {
 		scannerErr = fmt.Errorf("stop position scanner: %w", shutdownCtx.Err())
 	}
 	c.positionScanner.Stop()
+	c.positionStreams.Close()
 
 	c.positionQueue.Close()
 	var poolErr error
@@ -389,6 +398,7 @@ func (c *Container) Close() error {
 	}
 	ctx := c.shutdownCtx
 	c.positionScanner.Stop()
+	c.positionStreams.Close()
 	c.positionQueue.Close()
 	pushCloseErr := c.pushClient.Close()
 	eventsCloseErr := c.tripEvents.Close()

@@ -10,6 +10,10 @@ import (
 	"time"
 
 	"github.com/segmentio/kafka-go"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/trace"
 
 	domaintrip "github.com/NorseSway6/template.git/internal/domain/trip"
 	"github.com/NorseSway6/template.git/internal/model"
@@ -207,6 +211,56 @@ func TestConsumerCommitsOnlyAfterCommandProcessing(t *testing.T) {
 	}
 	if len(metrics.results) != 1 || metrics.results[0] != resultSuccess {
 		t.Errorf("consumed results = %v, want [%s]", metrics.results, resultSuccess)
+	}
+}
+
+func TestConsumerContinuesW3CTraceFromKafkaHeaders(t *testing.T) {
+	previousProvider := otel.GetTracerProvider()
+	previousPropagator := otel.GetTextMapPropagator()
+	provider := sdktrace.NewTracerProvider()
+	otel.SetTracerProvider(provider)
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previousProvider)
+		otel.SetTextMapPropagator(previousPropagator)
+		_ = provider.Shutdown(context.Background())
+	})
+
+	parent := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    trace.TraceID{16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1},
+		SpanID:     trace.SpanID{8, 7, 6, 5, 4, 3, 2, 1},
+		TraceFlags: trace.FlagsSampled,
+		Remote:     true,
+	})
+	carrier := propagation.MapCarrier{}
+	otel.GetTextMapPropagator().Inject(trace.ContextWithRemoteSpanContext(context.Background(), parent), carrier)
+	headers := make([]kafka.Header, 0, len(carrier))
+	for key, value := range carrier {
+		headers = append(headers, kafka.Header{Key: key, Value: []byte(value)})
+	}
+
+	var usecaseSpan trace.SpanContext
+	reader := newTestReader(kafka.Message{
+		Topic: testCommandsTopic, Offset: 14, Value: []byte(validCommand), Headers: headers,
+	})
+	consumer := newTestConsumer(t, reader, newTestDLQ(), testUsecase{
+		do: func(ctx context.Context, _ model.CreateTripInput, _ string) (*domaintrip.Trip, bool, error) {
+			usecaseSpan = trace.SpanFromContext(ctx).SpanContext()
+			return &domaintrip.Trip{ID: "trip-123"}, false, nil
+		},
+	}, &testMetrics{})
+
+	if err := consumer.processMessage(context.Background(), <-reader.messages); err != nil {
+		t.Fatalf("processMessage() error = %v", err)
+	}
+	if !usecaseSpan.IsValid() {
+		t.Fatal("usecase received no active consume span")
+	}
+	if usecaseSpan.TraceID() != parent.TraceID() {
+		t.Errorf("consume trace ID = %s, want parent trace ID %s", usecaseSpan.TraceID(), parent.TraceID())
+	}
+	if usecaseSpan.SpanID() == parent.SpanID() {
+		t.Error("consumer did not create a child span")
 	}
 }
 

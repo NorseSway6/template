@@ -9,9 +9,13 @@ import (
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	pushv1 "github.com/NorseSway6/template.git/internal/generated/push/v1"
@@ -61,6 +65,17 @@ func (c *Client) RequestPosition(ctx context.Context, tripID, driverID string) e
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 
+	ctx, span := otel.Tracer("tripgo/gateway/push").Start(
+		ctx,
+		pushv1.PushService_SendPush_FullMethodName,
+		trace.WithSpanKind(trace.SpanKindClient),
+	)
+	defer span.End()
+	span.SetAttributes(
+		attribute.String("rpc.system", "grpc"),
+		attribute.String("rpc.method", pushv1.PushService_SendPush_FullMethodName),
+	)
+	ctx = injectTraceMetadata(ctx)
 	_, err := c.client.SendPush(ctx, &pushv1.SendPushRequest{
 		RequestId:   uuid.NewString(),
 		RecipientId: driverID,
@@ -68,11 +83,32 @@ func (c *Client) RequestPosition(ctx context.Context, tripID, driverID string) e
 		Data:        map[string]string{"trip_id": tripID},
 	})
 	code := status.Code(err)
+	span.SetAttributes(attribute.String("rpc.grpc.status_code", code.String()))
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(otelcodes.Error, code.String())
+	}
 	c.requests.Add(ctx, 1, metric.WithAttributes(attribute.String("grpc.status_code", code.String())))
 	if err != nil {
 		return fmt.Errorf("push service SendPush failed with gRPC status %s: %w", code, err)
 	}
 	return nil
+}
+
+// injectTraceMetadata добавляет метаданные трассировки в контекст gRPC-запроса.
+func injectTraceMetadata(ctx context.Context) context.Context {
+	md, ok := metadata.FromOutgoingContext(ctx)
+	if !ok {
+		md = metadata.MD{}
+	} else {
+		md = md.Copy()
+	}
+	carrier := propagation.MapCarrier{}
+	otel.GetTextMapPropagator().Inject(ctx, carrier)
+	for key, value := range carrier {
+		md.Set(key, value)
+	}
+	return metadata.NewOutgoingContext(ctx, md)
 }
 
 // Close закрывает соединение с Push Service.

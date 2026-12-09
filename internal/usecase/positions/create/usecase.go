@@ -13,12 +13,17 @@ type Usecase struct {
 	repo    tripRepository
 	tx      txManager
 	metrics metrics
+	streams positionPublisher
 	now     func() time.Time
 }
 
 // New создает новый экземпляр Usecase.
-func New(repo tripRepository, txManager txManager, now func() time.Time, metrics metrics) *Usecase {
-	return &Usecase{repo: repo, tx: txManager, now: now, metrics: metrics}
+func New(repo tripRepository, txManager txManager, now func() time.Time, metrics metrics, streams ...positionPublisher) *Usecase {
+	var publisher positionPublisher
+	if len(streams) > 0 {
+		publisher = streams[0]
+	}
+	return &Usecase{repo: repo, tx: txManager, now: now, metrics: metrics, streams: publisher}
 }
 
 // Do сохраняет позицию на основе входных данных.
@@ -44,5 +49,8 @@ func (u *Usecase) Do(ctx context.Context, in model.CreatePositionInput) (*trip.P
 	}
 
 	u.metrics.PositionSaved(ctx)
+	if u.streams != nil {
+		u.streams.Publish(p)
+	}
 	return p, nil
 }

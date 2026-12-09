@@ -13,8 +13,13 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/segmentio/kafka-go"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/NorseSway6/template.git/internal/domain/trip"
+	kafkainfra "github.com/NorseSway6/template.git/internal/infra/kafka"
 	"github.com/NorseSway6/template.git/internal/model"
 )
 
@@ -174,7 +179,17 @@ func (c *Consumer) Run(ctx context.Context) error {
 
 // processMessage обрабатывает одно сообщение из Kafka, выполняя команду создания поездки и обрабатывая возможные ошибки.
 func (c *Consumer) processMessage(ctx context.Context, message kafka.Message) error {
-	processCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.timeout)
+	parentCtx := kafkainfra.ExtractTraceContext(ctx, message.Headers)
+	traceCtx, span := otel.Tracer("tripgo/kafka").Start(parentCtx, "consume", trace.WithSpanKind(trace.SpanKindConsumer))
+	defer span.End()
+	span.SetAttributes(
+		attribute.String("messaging.system", "kafka"),
+		attribute.String("messaging.destination.name", message.Topic),
+		attribute.String("messaging.operation.type", "process"),
+		attribute.Int("messaging.kafka.partition", message.Partition),
+		attribute.Int64("messaging.kafka.offset", message.Offset),
+	)
+	processCtx, cancel := context.WithTimeout(context.WithoutCancel(traceCtx), c.timeout)
 	defer cancel()
 	input, commandID, err := decodeCommand(message.Value)
 	if err == nil {
@@ -199,12 +214,15 @@ func (c *Consumer) processMessage(ctx context.Context, message kafka.Message) er
 		}
 		err = processErr
 	}
+	span.RecordError(err)
+	span.SetStatus(otelcodes.Error, err.Error())
 
 	reason := "processing_error"
 	if inputErr := isInvalidCommandError(err); inputErr {
 		reason = "invalid_command"
 	}
-	if dlqErr := c.publishToDLQ(ctx, message, reason, err); dlqErr != nil {
+	if dlqErr := c.publishToDLQ(traceCtx, message, reason, err); dlqErr != nil {
+		span.RecordError(dlqErr)
 		c.metrics.Consumed(processCtx, resultError)
 		return errors.Join(err, dlqErr)
 	}
