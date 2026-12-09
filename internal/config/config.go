@@ -10,9 +10,16 @@ import (
 // Config хранит настройки сервиса.
 type Config struct {
 	HttpAddr                string
+	GrpcAddr                string
 	LogLevel                string
 	DatabaseURL             string
+	PushGRPCAddr            string
 	PushHTTPUrl             string
+	BrokerBrokers           string
+	TripEventsTopic         string
+	TripCommandsTopic       string
+	TripCommandsDLQTopic    string
+	ConsumerGroup           string
 	DatabaseMaxConns        int32
 	DatabaseMinConns        int32
 	PositionQueueSize       int32
@@ -32,11 +39,30 @@ type Config struct {
 	PushRequestTimeout      time.Duration
 }
 
+// externalServicesConfig хранит настройки внешних сервисов, таких как push-сервис и брокер сообщений.
+type externalServicesConfig struct {
+	pushGRPCAddr    string
+	brokerBrokers   string
+	tripEventsTopic string
+}
+
+// commandConsumerConfig хранит настройки для потребителя команд поездок.
+type commandConsumerConfig struct {
+	topic    string
+	dlqTopic string
+	group    string
+}
+
 // LoadConfig загружает из .env конфигурацию и валидирует.
 func LoadAndValidateConfig() (Config, error) {
 	httpAddr := os.Getenv("HTTP_ADDR")
 	if httpAddr == "" {
 		return Config{}, fmt.Errorf("HTTP_ADDR is required")
+	}
+
+	grpcAddr := os.Getenv("GRPC_ADDR")
+	if grpcAddr == "" {
+		return Config{}, fmt.Errorf("GRPC_ADDR is required")
 	}
 
 	logLevel := os.Getenv("LOG_LEVEL")
@@ -52,6 +78,15 @@ func LoadAndValidateConfig() (Config, error) {
 	pushURL := os.Getenv("PUSH_HTTP_URL")
 	if pushURL == "" {
 		return Config{}, fmt.Errorf("PUSH_HTTP_URL is required")
+	}
+
+	externalServices, err := loadExternalServicesConfig()
+	if err != nil {
+		return Config{}, err
+	}
+	commandConsumer, err := loadCommandConsumerConfig()
+	if err != nil {
+		return Config{}, err
 	}
 
 	databaseMaxConns, err := parseIntEnvVar("DATABASE_MAX_CONNS")
@@ -141,9 +176,16 @@ func LoadAndValidateConfig() (Config, error) {
 
 	cfg := Config{
 		HttpAddr:                httpAddr,
+		GrpcAddr:                grpcAddr,
 		LogLevel:                logLevel,
 		DatabaseURL:             databaseURL,
+		PushGRPCAddr:            externalServices.pushGRPCAddr,
 		PushHTTPUrl:             pushURL,
+		BrokerBrokers:           externalServices.brokerBrokers,
+		TripEventsTopic:         externalServices.tripEventsTopic,
+		TripCommandsTopic:       commandConsumer.topic,
+		TripCommandsDLQTopic:    commandConsumer.dlqTopic,
+		ConsumerGroup:           commandConsumer.group,
 		DatabaseMaxConns:        databaseMaxConns,
 		DatabaseMinConns:        databaseMinConns,
 		PositionQueueSize:       queueSize,
@@ -163,20 +205,28 @@ func LoadAndValidateConfig() (Config, error) {
 		PushRequestTimeout:      pushRequestTimeout,
 	}
 
+	if err := validateConfig(cfg); err != nil {
+		return Config{}, err
+	}
+
+	return cfg, nil
+}
+
+func validateConfig(cfg Config) error {
 	if cfg.DatabaseMaxConns <= 0 {
-		return Config{}, fmt.Errorf("DATABASE_MAX_CONNS must be greater than zero")
+		return fmt.Errorf("DATABASE_MAX_CONNS must be greater than zero")
 	}
 	if cfg.DatabaseMinConns < 0 || cfg.DatabaseMinConns > cfg.DatabaseMaxConns {
-		return Config{}, fmt.Errorf("DATABASE_MIN_CONNS must be between zero and DATABASE_MAX_CONNS")
+		return fmt.Errorf("DATABASE_MIN_CONNS must be between zero and DATABASE_MAX_CONNS")
 	}
 	if cfg.PositionQueueSize <= 0 {
-		return Config{}, fmt.Errorf("POSITION_QUEUE_SIZE must be greater than zero")
+		return fmt.Errorf("POSITION_QUEUE_SIZE must be greater than zero")
 	}
 	if cfg.PositionWorkers <= 0 {
-		return Config{}, fmt.Errorf("POSITION_WORKERS must be greater than zero")
+		return fmt.Errorf("POSITION_WORKERS must be greater than zero")
 	}
 	if cfg.PositionScanBatchSize <= 0 {
-		return Config{}, fmt.Errorf("POSITION_SCAN_BATCH_SIZE must be greater than zero")
+		return fmt.Errorf("POSITION_SCAN_BATCH_SIZE must be greater than zero")
 	}
 
 	for _, timeout := range []struct {
@@ -197,10 +247,53 @@ func LoadAndValidateConfig() (Config, error) {
 		{"PUSH_REQUEST_TIMEOUT", cfg.PushRequestTimeout},
 	} {
 		if timeout.duration <= 0 {
-			return Config{}, fmt.Errorf("%s must be greater than zero", timeout.name)
+			return fmt.Errorf("%s must be greater than zero", timeout.name)
 		}
 	}
+	return nil
+}
 
+// loadExternalServicesConfig загружает конфигурацию внешних сервисов из переменных окружения.
+func loadExternalServicesConfig() (externalServicesConfig, error) {
+	cfg := externalServicesConfig{
+		pushGRPCAddr:    os.Getenv("PUSH_GRPC_ADDR"),
+		brokerBrokers:   os.Getenv("BROKER_BROKERS"),
+		tripEventsTopic: os.Getenv("TRIP_EVENTS_TOPIC"),
+	}
+	for _, required := range []struct {
+		name  string
+		value string
+	}{
+		{name: "PUSH_GRPC_ADDR", value: cfg.pushGRPCAddr},
+		{name: "BROKER_BROKERS", value: cfg.brokerBrokers},
+		{name: "TRIP_EVENTS_TOPIC", value: cfg.tripEventsTopic},
+	} {
+		if required.value == "" {
+			return externalServicesConfig{}, fmt.Errorf("%s is required", required.name)
+		}
+	}
+	return cfg, nil
+}
+
+// loadCommandConsumerConfig загружает конфигурацию потребителя команд поездок из переменных окружения.
+func loadCommandConsumerConfig() (commandConsumerConfig, error) {
+	cfg := commandConsumerConfig{
+		topic:    os.Getenv("TRIP_COMMANDS_TOPIC"),
+		dlqTopic: os.Getenv("TRIP_COMMANDS_DLQ_TOPIC"),
+		group:    os.Getenv("CONSUMER_GROUP"),
+	}
+	for _, required := range []struct {
+		name  string
+		value string
+	}{
+		{name: "TRIP_COMMANDS_TOPIC", value: cfg.topic},
+		{name: "TRIP_COMMANDS_DLQ_TOPIC", value: cfg.dlqTopic},
+		{name: "CONSUMER_GROUP", value: cfg.group},
+	} {
+		if required.value == "" {
+			return commandConsumerConfig{}, fmt.Errorf("%s is required", required.name)
+		}
+	}
 	return cfg, nil
 }
 

@@ -13,13 +13,30 @@ type Usecase struct {
 	repo    tripRepository
 	tx      txManager
 	metrics metrics
+	events  eventPublisher
+	streams positionStreamCloser
 	logger  *slog.Logger
 	now     func() time.Time
 }
 
 // New создает новый экземпляр Usecase.
-func New(repo tripRepository, txManager txManager, now func() time.Time, metrics metrics, logger *slog.Logger) *Usecase {
-	return &Usecase{repo: repo, tx: txManager, now: now, metrics: metrics, logger: logger}
+func New(
+	repo tripRepository,
+	txManager txManager,
+	now func() time.Time,
+	metrics metrics,
+	events eventPublisher,
+	logger *slog.Logger,
+	streams ...positionStreamCloser,
+) *Usecase {
+	var streamCloser positionStreamCloser
+	if len(streams) > 0 {
+		streamCloser = streams[0]
+	}
+	return &Usecase{
+		repo: repo, tx: txManager, now: now, metrics: metrics,
+		events: events, streams: streamCloser, logger: logger,
+	}
 }
 
 // Do завершает поездку указанного tripID.
@@ -45,11 +62,23 @@ func (u *Usecase) Do(ctx context.Context, tripID string) (*trip.Trip, error) {
 	})
 
 	if err == nil {
+		if u.streams != nil {
+			u.streams.CloseTrip(tripID)
+		}
 		u.metrics.TripCompleted(ctx)
 		u.logger.InfoContext(ctx, "trip completed",
 			"event", "trip.completed",
 			"trip_id", finishedTrip.ID,
 		)
+		if err := u.events.PublishTripCompleted(ctx, finishedTrip); err != nil {
+			u.metrics.EventPublished(ctx, "error")
+			u.logger.ErrorContext(ctx, "publish trip completed event failed",
+				"trip_id", finishedTrip.ID,
+				"error", err,
+			)
+		} else {
+			u.metrics.EventPublished(ctx, "success")
+		}
 	}
 
 	return finishedTrip, err

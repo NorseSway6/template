@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 )
 
@@ -11,6 +12,7 @@ import (
 type TripMetrics struct {
 	created   metric.Int64Counter
 	completed metric.Int64Counter
+	published metric.Int64Counter
 }
 
 // NewTripMetrics создает новый экземпляр TripMetrics с заданными счетчиками метрик.
@@ -24,7 +26,11 @@ func NewTripMetrics() (*TripMetrics, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &TripMetrics{created: created, completed: completed}, nil
+	published, err := m.Int64Counter("tripgo.events.published")
+	if err != nil {
+		return nil, err
+	}
+	return &TripMetrics{created: created, completed: completed, published: published}, nil
 }
 
 // TripCreated увеличивает счетчик созданных поездок на 1.
@@ -35,4 +41,9 @@ func (t *TripMetrics) TripCreated(ctx context.Context) {
 // TripCompleted увеличивает счетчик завершенных поездок на 1.
 func (t *TripMetrics) TripCompleted(ctx context.Context) {
 	t.completed.Add(ctx, 1)
+}
+
+// EventPublished увеличивает счетчик опубликованных событий на 1.
+func (t *TripMetrics) EventPublished(ctx context.Context, result string) {
+	t.published.Add(ctx, 1, metric.WithAttributes(attribute.String("result", result)))
 }

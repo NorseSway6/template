@@ -82,3 +82,74 @@ func TestUsecaseDo(t *testing.T) {
 		}
 	})
 }
+
+func TestUsecaseDoFromCommand(t *testing.T) {
+	commandID := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	input := model.CreateTripInput{
+		UserID:     "11111111-1111-4111-8111-111111111111",
+		DriverID:   "22222222-2222-4222-8222-222222222222",
+		Price:      1450,
+		StartPoint: trip.Point{Latitude: 59.9, Longitude: 30.3},
+		EndPoint:   trip.Point{Latitude: 59.8, Longitude: 30.4},
+	}
+
+	t.Run("created once", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		repo := NewMocktripRepository(ctrl)
+		tx := NewMocktxManager(ctrl)
+		metrics := NewMockmetrics(ctrl)
+		uc := New(repo, tx, time.Now, func() string { return testTripID }, metrics,
+			telemetry.NewJSONLogger(slog.LevelInfo, "test", io.Discard))
+
+		tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, fn func(context.Context) error) error {
+			return fn(ctx)
+		})
+		repo.EXPECT().CreateFromCommand(gomock.Any(), gomock.Any(), commandID).DoAndReturn(
+			func(_ context.Context, created *trip.Trip, gotCommandID string) (bool, error) {
+				if gotCommandID != commandID || created.ID != testTripID || created.DriverID != input.DriverID {
+					t.Fatalf("CreateFromCommand() got trip=%#v commandID=%q", created, gotCommandID)
+				}
+				return true, nil
+			},
+		)
+		metrics.EXPECT().TripCreated(gomock.Any())
+
+		created, duplicate, err := uc.DoFromCommand(context.Background(), input, commandID)
+		if err != nil {
+			t.Fatalf("DoFromCommand() error = %v", err)
+		}
+		if duplicate || created == nil || created.ID != testTripID {
+			t.Fatalf("DoFromCommand() = (%#v, %v), want created trip and duplicate=false", created, duplicate)
+		}
+	})
+
+	t.Run("duplicate does not create another trip", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		repo := NewMocktripRepository(ctrl)
+		tx := NewMocktxManager(ctrl)
+		metrics := NewMockmetrics(ctrl)
+		uc := New(repo, tx, time.Now, func() string { return testTripID }, metrics,
+			telemetry.NewJSONLogger(slog.LevelInfo, "test", io.Discard))
+
+		tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, fn func(context.Context) error) error {
+			return fn(ctx)
+		})
+		repo.EXPECT().CreateFromCommand(gomock.Any(), gomock.Any(), commandID).Return(false, nil)
+		metrics.EXPECT().TripCreated(gomock.Any()).Times(0)
+
+		created, duplicate, err := uc.DoFromCommand(context.Background(), input, commandID)
+		if err != nil {
+			t.Fatalf("DoFromCommand() error = %v", err)
+		}
+		if !duplicate || created != nil {
+			t.Fatalf("DoFromCommand() = (%#v, %v), want nil trip and duplicate=true", created, duplicate)
+		}
+	})
+
+	t.Run("invalid command ID is rejected", func(t *testing.T) {
+		uc := New(nil, nil, time.Now, func() string { return testTripID }, nil, nil)
+		if _, _, err := uc.DoFromCommand(context.Background(), input, "not-a-uuid"); err == nil {
+			t.Fatal("DoFromCommand() error = nil, want invalid command ID error")
+		}
+	})
+}

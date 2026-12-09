@@ -21,4 +21,8 @@ type (
 	metrics interface {
 		PositionSaved(ctx context.Context)
 	}
+
+	positionPublisher interface {
+		Publish(position *trip.Position)
+	}
 )
