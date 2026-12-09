@@ -2,6 +2,7 @@ package grpc
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -58,7 +59,9 @@ func TestServerGetTrip(t *testing.T) {
 	t.Cleanup(func() {
 		server.Stop()
 		_ = listener.Close()
-		<-serveDone
+		if err := <-serveDone; err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+			t.Errorf("Serve() error = %v", err)
+		}
 	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)

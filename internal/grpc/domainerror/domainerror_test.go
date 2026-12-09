@@ -4,8 +4,9 @@ import (
 	"errors"
 	"testing"
 
-	domaintrip "github.com/NorseSway6/template.git/internal/domain/trip"
 	"google.golang.org/grpc/codes"
+
+	domaintrip "github.com/NorseSway6/template.git/internal/domain/trip"
 )
 
 func TestProblemMapsDomainErrors(t *testing.T) {

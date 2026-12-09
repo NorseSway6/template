@@ -103,9 +103,9 @@ func (p *TripCompletedProducer) PublishTripCompleted(ctx context.Context, finish
 	}
 	headers = injectTraceHeaders(publishCtx, headers)
 	err = p.writer.WriteMessages(publishCtx, kafka.Message{
-		Topic: p.topic,
-		Key:   []byte(finishedTrip.ID),
-		Value: value,
+		Topic:   p.topic,
+		Key:     []byte(finishedTrip.ID),
+		Value:   value,
 		Headers: headers,
 	})
 	if err != nil {

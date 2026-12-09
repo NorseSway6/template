@@ -193,3 +193,39 @@ func (mr *MockeventPublisherMockRecorder) PublishTripCompleted(ctx, finishedTrip
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PublishTripCompleted", reflect.TypeOf((*MockeventPublisher)(nil).PublishTripCompleted), ctx, finishedTrip)
 }
+
+// MockpositionStreamCloser is a mock of positionStreamCloser interface.
+type MockpositionStreamCloser struct {
+	ctrl     *gomock.Controller
+	recorder *MockpositionStreamCloserMockRecorder
+	isgomock struct{}
+}
+
+// MockpositionStreamCloserMockRecorder is the mock recorder for MockpositionStreamCloser.
+type MockpositionStreamCloserMockRecorder struct {
+	mock *MockpositionStreamCloser
+}
+
+// NewMockpositionStreamCloser creates a new mock instance.
+func NewMockpositionStreamCloser(ctrl *gomock.Controller) *MockpositionStreamCloser {
+	mock := &MockpositionStreamCloser{ctrl: ctrl}
+	mock.recorder = &MockpositionStreamCloserMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockpositionStreamCloser) EXPECT() *MockpositionStreamCloserMockRecorder {
+	return m.recorder
+}
+
+// CloseTrip mocks base method.
+func (m *MockpositionStreamCloser) CloseTrip(tripID string) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "CloseTrip", tripID)
+}
+
+// CloseTrip indicates an expected call of CloseTrip.
+func (mr *MockpositionStreamCloserMockRecorder) CloseTrip(tripID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CloseTrip", reflect.TypeOf((*MockpositionStreamCloser)(nil).CloseTrip), tripID)
+}

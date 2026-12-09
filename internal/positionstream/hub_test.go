@@ -7,18 +7,20 @@ import (
 	"github.com/NorseSway6/template.git/internal/domain/trip"
 )
 
+const testTripID = "trip-1"
+
 func TestHubPublishesToAllSubscribersAndClosesTrip(t *testing.T) {
 	hub := New()
-	first, err := hub.Subscribe("trip-1")
+	first, err := hub.Subscribe(testTripID)
 	if err != nil {
 		t.Fatalf("Subscribe() first error = %v", err)
 	}
-	second, err := hub.Subscribe("trip-1")
+	second, err := hub.Subscribe(testTripID)
 	if err != nil {
 		t.Fatalf("Subscribe() second error = %v", err)
 	}
 
-	position := &trip.Position{TripID: "trip-1", ID: "1"}
+	position := &trip.Position{TripID: testTripID, ID: "1"}
 	hub.Publish(position)
 	for name, subscription := range map[string]*Subscription{"first": first, "second": second} {
 		select {
@@ -31,7 +33,7 @@ func TestHubPublishesToAllSubscribersAndClosesTrip(t *testing.T) {
 		}
 	}
 
-	hub.CloseTrip("trip-1")
+	hub.CloseTrip(testTripID)
 	for name, subscription := range map[string]*Subscription{"first": first, "second": second} {
 		select {
 		case _, ok := <-subscription.Positions:
@@ -47,20 +49,20 @@ func TestHubPublishesToAllSubscribersAndClosesTrip(t *testing.T) {
 
 func TestHubClosesOnlySlowSubscriberWhenBufferIsFull(t *testing.T) {
 	hub := New()
-	slow, err := hub.Subscribe("trip-1")
+	slow, err := hub.Subscribe(testTripID)
 	if err != nil {
 		t.Fatalf("Subscribe() slow error = %v", err)
 	}
-	fast, err := hub.Subscribe("trip-1")
+	fast, err := hub.Subscribe(testTripID)
 	if err != nil {
 		t.Fatalf("Subscribe() fast error = %v", err)
 	}
 
 	for i := 0; i < 16; i++ {
-		hub.Publish(&trip.Position{TripID: "trip-1", ID: "position"})
+		hub.Publish(&trip.Position{TripID: testTripID, ID: "position"})
 		<-fast.Positions
 	}
-	hub.Publish(&trip.Position{TripID: "trip-1", ID: "overflow"})
+	hub.Publish(&trip.Position{TripID: testTripID, ID: "overflow"})
 
 	select {
 	case <-slow.Overflow:
@@ -79,7 +81,7 @@ func TestHubClosesOnlySlowSubscriberWhenBufferIsFull(t *testing.T) {
 		t.Fatal("fast subscriber did not receive item that overflowed slow subscriber")
 	}
 
-	next := &trip.Position{TripID: "trip-1", ID: "next"}
+	next := &trip.Position{TripID: testTripID, ID: "next"}
 	hub.Publish(next)
 	select {
 	case got := <-fast.Positions:
@@ -96,7 +98,7 @@ func TestHubClosesOnlySlowSubscriberWhenBufferIsFull(t *testing.T) {
 
 func TestHubCloseReleasesSubscriptionsAndRejectsNewOnes(t *testing.T) {
 	hub := New()
-	subscription, err := hub.Subscribe("trip-1")
+	subscription, err := hub.Subscribe(testTripID)
 	if err != nil {
 		t.Fatalf("Subscribe() error = %v", err)
 	}

@@ -8,6 +8,8 @@ import (
 	"github.com/NorseSway6/template.git/internal/grpc/domainerror"
 )
 
+const requiredFieldReason = "is required"
+
 // Handler обрабатывает gRPC-запросы, связанные с созданием позиции.
 type Handler struct {
 	uc     usecase
@@ -22,15 +24,15 @@ func New(uc usecase, cancel queueCanceller) *Handler {
 // AddPosition сохраняет координату поездки.
 func (h *Handler) AddPosition(ctx context.Context, req *tripv1.AddPositionRequest) (*tripv1.Position, error) {
 	if req == nil {
-		err := &dtrip.ValidationError{Field: "request", Reason: "is required"}
+		err := &dtrip.ValidationError{Field: "request", Reason: requiredFieldReason}
 		return nil, domainerror.WriteError(ctx, err)
 	}
 	if req.Coordinates == nil {
-		err := &dtrip.ValidationError{Field: "coordinates", Reason: "is required"}
+		err := &dtrip.ValidationError{Field: "coordinates", Reason: requiredFieldReason}
 		return nil, domainerror.WriteError(ctx, err)
 	}
 	if req.RecordedAt == nil {
-		err := &dtrip.ValidationError{Field: "recorded_at", Reason: "is required"}
+		err := &dtrip.ValidationError{Field: "recorded_at", Reason: requiredFieldReason}
 		return nil, domainerror.WriteError(ctx, err)
 	}
 	if err := req.RecordedAt.CheckValid(); err != nil {

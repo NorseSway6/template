@@ -3,8 +3,9 @@ package grpc
 import (
 	"context"
 
-	tripv1 "github.com/NorseSway6/template.git/internal/generated/trip/v1"
 	"google.golang.org/grpc"
+
+	tripv1 "github.com/NorseSway6/template.git/internal/generated/trip/v1"
 )
 
 type tripService interface {

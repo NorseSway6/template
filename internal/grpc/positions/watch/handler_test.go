@@ -6,14 +6,15 @@ import (
 	"testing"
 	"time"
 
-	domaintrip "github.com/NorseSway6/template.git/internal/domain/trip"
-	tripv1 "github.com/NorseSway6/template.git/internal/generated/trip/v1"
-	"github.com/NorseSway6/template.git/internal/positionstream"
 	"go.uber.org/goleak"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+
+	domaintrip "github.com/NorseSway6/template.git/internal/domain/trip"
+	tripv1 "github.com/NorseSway6/template.git/internal/generated/trip/v1"
+	"github.com/NorseSway6/template.git/internal/positionstream"
 )
 
 const watchTestTripID = "33333333-3333-4333-8333-333333333333"

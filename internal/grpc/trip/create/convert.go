@@ -6,7 +6,6 @@ import (
 
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	"github.com/NorseSway6/template.git/internal/domain/trip"
 	dtrip "github.com/NorseSway6/template.git/internal/domain/trip"
 	tripv1 "github.com/NorseSway6/template.git/internal/generated/trip/v1"
 	"github.com/NorseSway6/template.git/internal/model"
@@ -17,8 +16,8 @@ func toInput(req *tripv1.CreateTripRequest) model.CreateTripInput {
 	return model.CreateTripInput{
 		UserID:     req.UserId,
 		DriverID:   req.DriverId,
-		StartPoint: trip.Point{Latitude: req.StartPoint.Latitude, Longitude: req.StartPoint.Longitude},
-		EndPoint:   trip.Point{Latitude: req.EndPoint.Latitude, Longitude: req.EndPoint.Longitude},
+		StartPoint: dtrip.Point{Latitude: req.StartPoint.Latitude, Longitude: req.StartPoint.Longitude},
+		EndPoint:   dtrip.Point{Latitude: req.EndPoint.Latitude, Longitude: req.EndPoint.Longitude},
 		Price:      req.Price,
 	}
 }

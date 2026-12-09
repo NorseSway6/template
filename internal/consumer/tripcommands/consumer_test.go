@@ -19,7 +19,10 @@ import (
 	"github.com/NorseSway6/template.git/internal/model"
 )
 
-const testCommandsTopic = "trip.commands.v1"
+const (
+	testCommandsTopic = "trip.commands.v1"
+	testCreatedTripID = "trip-123"
+)
 
 const validCommand = `{
 	"command_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
@@ -193,7 +196,7 @@ func TestConsumerCommitsOnlyAfterCommandProcessing(t *testing.T) {
 				t.Errorf("command ID = %q", commandID)
 			}
 			close(processed)
-			return &domaintrip.Trip{ID: "trip-123"}, false, nil
+			return &domaintrip.Trip{ID: testCreatedTripID}, false, nil
 		},
 	}, metrics)
 
@@ -246,7 +249,7 @@ func TestConsumerContinuesW3CTraceFromKafkaHeaders(t *testing.T) {
 	consumer := newTestConsumer(t, reader, newTestDLQ(), testUsecase{
 		do: func(ctx context.Context, _ model.CreateTripInput, _ string) (*domaintrip.Trip, bool, error) {
 			usecaseSpan = trace.SpanFromContext(ctx).SpanContext()
-			return &domaintrip.Trip{ID: "trip-123"}, false, nil
+			return &domaintrip.Trip{ID: testCreatedTripID}, false, nil
 		},
 	}, &testMetrics{})
 
@@ -322,7 +325,7 @@ func TestConsumerContinuesPartitionAfterSendingInvalidCommandToDLQ(t *testing.T)
 	consumer := newTestConsumer(t, reader, newTestDLQ(), testUsecase{
 		do: func(context.Context, model.CreateTripInput, string) (*domaintrip.Trip, bool, error) {
 			processed <- struct{}{}
-			return &domaintrip.Trip{ID: "trip-123"}, false, nil
+			return &domaintrip.Trip{ID: testCreatedTripID}, false, nil
 		},
 	}, &testMetrics{})
 
@@ -384,7 +387,7 @@ func TestConsumerKeepsRunningWhenOffsetCommitFails(t *testing.T) {
 	metrics := &testMetrics{}
 	consumer := newTestConsumer(t, reader, newTestDLQ(), testUsecase{
 		do: func(context.Context, model.CreateTripInput, string) (*domaintrip.Trip, bool, error) {
-			return &domaintrip.Trip{ID: "trip-123"}, false, nil
+			return &domaintrip.Trip{ID: testCreatedTripID}, false, nil
 		},
 	}, metrics)
 

@@ -205,20 +205,28 @@ func LoadAndValidateConfig() (Config, error) {
 		PushRequestTimeout:      pushRequestTimeout,
 	}
 
+	if err := validateConfig(cfg); err != nil {
+		return Config{}, err
+	}
+
+	return cfg, nil
+}
+
+func validateConfig(cfg Config) error {
 	if cfg.DatabaseMaxConns <= 0 {
-		return Config{}, fmt.Errorf("DATABASE_MAX_CONNS must be greater than zero")
+		return fmt.Errorf("DATABASE_MAX_CONNS must be greater than zero")
 	}
 	if cfg.DatabaseMinConns < 0 || cfg.DatabaseMinConns > cfg.DatabaseMaxConns {
-		return Config{}, fmt.Errorf("DATABASE_MIN_CONNS must be between zero and DATABASE_MAX_CONNS")
+		return fmt.Errorf("DATABASE_MIN_CONNS must be between zero and DATABASE_MAX_CONNS")
 	}
 	if cfg.PositionQueueSize <= 0 {
-		return Config{}, fmt.Errorf("POSITION_QUEUE_SIZE must be greater than zero")
+		return fmt.Errorf("POSITION_QUEUE_SIZE must be greater than zero")
 	}
 	if cfg.PositionWorkers <= 0 {
-		return Config{}, fmt.Errorf("POSITION_WORKERS must be greater than zero")
+		return fmt.Errorf("POSITION_WORKERS must be greater than zero")
 	}
 	if cfg.PositionScanBatchSize <= 0 {
-		return Config{}, fmt.Errorf("POSITION_SCAN_BATCH_SIZE must be greater than zero")
+		return fmt.Errorf("POSITION_SCAN_BATCH_SIZE must be greater than zero")
 	}
 
 	for _, timeout := range []struct {
@@ -239,11 +247,10 @@ func LoadAndValidateConfig() (Config, error) {
 		{"PUSH_REQUEST_TIMEOUT", cfg.PushRequestTimeout},
 	} {
 		if timeout.duration <= 0 {
-			return Config{}, fmt.Errorf("%s must be greater than zero", timeout.name)
+			return fmt.Errorf("%s must be greater than zero", timeout.name)
 		}
 	}
-
-	return cfg, nil
+	return nil
 }
 
 // loadExternalServicesConfig загружает конфигурацию внешних сервисов из переменных окружения.
