@@ -27,17 +27,26 @@ const (
 	resultSuccess        = "success"
 	resultDuplicate      = "duplicate"
 	resultError          = "error"
+	resultDLQ            = "dlq"
 	partitionConcurrency = 8
+	lagPollInterval      = 5 * time.Second
 )
 
 // Consumer представляет потребителя команд создания поездок из Kafka.
 type Consumer struct {
-	reader  reader
-	dlq     deadLetterPublisher
-	usecase createTripUsecase
-	metrics metrics
-	logger  *slog.Logger
-	timeout time.Duration
+	reader         reader
+	dlq            deadLetterPublisher
+	usecase        createTripUsecase
+	metrics        metrics
+	logger         *slog.Logger
+	timeout        time.Duration
+	workCtx        context.Context
+	cancelWork     context.CancelFunc
+	readerClose    sync.Once
+	readerCloseErr error
+	abortOnce      sync.Once
+	closeOnce      sync.Once
+	closeErr       error
 }
 
 // createTripCommand представляет команду создания поездки, полученную из Kafka.
@@ -57,9 +66,69 @@ type commandPoint struct {
 	Longitude *float64 `json:"longitude"`
 }
 
-// partitionWorker представляет воркер для обработки сообщений из одной партиции Kafka.
+// partitionWorker сохраняет порядок команд одной партиции и не блокирует dispatcher на медленной партиции.
 type partitionWorker struct {
-	messages chan kafka.Message
+	mu       sync.Mutex
+	messages []kafka.Message
+	wake     chan struct{}
+	closed   bool
+}
+
+// newPartitionWorker создает новый экземпляр partitionWorker.
+func newPartitionWorker() *partitionWorker {
+	return &partitionWorker{wake: make(chan struct{}, 1)}
+}
+
+// enqueue добавляет сообщение в очередь partitionWorker и уведомляет о его наличии.
+func (w *partitionWorker) enqueue(message kafka.Message) {
+	w.mu.Lock()
+	if !w.closed {
+		w.messages = append(w.messages, message)
+	}
+	w.mu.Unlock()
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
+}
+
+// next возвращает следующее сообщение из очереди partitionWorker, блокируя вызов до появления сообщения или закрытия worker.
+func (w *partitionWorker) next(ctx context.Context) (kafka.Message, bool) {
+	for {
+		if ctx.Err() != nil {
+			return kafka.Message{}, false
+		}
+		w.mu.Lock()
+		if len(w.messages) > 0 {
+			message := w.messages[0]
+			w.messages[0] = kafka.Message{}
+			w.messages = w.messages[1:]
+			w.mu.Unlock()
+			return message, true
+		}
+		closed := w.closed
+		w.mu.Unlock()
+		if closed {
+			return kafka.Message{}, false
+		}
+
+		select {
+		case <-ctx.Done():
+			return kafka.Message{}, false
+		case <-w.wake:
+		}
+	}
+}
+
+// close закрывает partitionWorker и разблокирует next, чтобы завершить обработку сообщений.
+func (w *partitionWorker) close() {
+	w.mu.Lock()
+	w.closed = true
+	w.mu.Unlock()
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
 }
 
 // New создает новый экземпляр Consumer для обработки команд создания поездок из Kafka.
@@ -89,8 +158,10 @@ func New(
 	if logger == nil {
 		logger = slog.Default()
 	}
+	workCtx, cancelWork := context.WithCancel(context.Background())
 	return &Consumer{
 		reader: r, dlq: dlq, usecase: uc, metrics: commandMetrics, timeout: timeout, logger: logger,
+		workCtx: workCtx, cancelWork: cancelWork,
 	}, nil
 }
 
@@ -101,8 +172,15 @@ func (c *Consumer) Run(ctx context.Context) error {
 
 	workers := make(map[int]*partitionWorker)
 	slots := make(chan struct{}, partitionConcurrency)
-	workerErrors := make(chan error, 1)
+	workerErrors := make(chan error, partitionConcurrency)
 	var workerGroup sync.WaitGroup
+	lagCtx, cancelLag := context.WithCancel(fetchCtx)
+	var lagGroup sync.WaitGroup
+	lagGroup.Add(1)
+	go func() {
+		defer lagGroup.Done()
+		c.reportGroupLag(lagCtx)
+	}()
 
 	runErr := error(nil)
 	for {
@@ -122,22 +200,27 @@ func (c *Consumer) Run(ctx context.Context) error {
 			continue
 		}
 
-		if lag := c.reader.Stats().Lag; lag >= 0 {
-			c.metrics.Lag(ctx, lag)
-		}
-
 		worker, ok := workers[message.Partition]
 		if !ok {
-			worker = &partitionWorker{messages: make(chan kafka.Message, 1)}
+			worker = newPartitionWorker()
 			workers[message.Partition] = worker
 			workerGroup.Add(1)
-			go func(partition int, partitionWorker *partitionWorker) {
+			go func(partition int, partitionQueue *partitionWorker) {
 				defer workerGroup.Done()
-				for message := range partitionWorker.messages {
-					if fetchCtx.Err() != nil {
+				for {
+					message, ok := partitionQueue.next(fetchCtx)
+					if !ok {
 						return
 					}
-					slots <- struct{}{}
+					select {
+					case slots <- struct{}{}:
+					case <-fetchCtx.Done():
+						return
+					}
+					if fetchCtx.Err() != nil {
+						<-slots
+						return
+					}
 					if err := c.processMessage(fetchCtx, message); err != nil {
 						<-slots
 						select {
@@ -151,19 +234,13 @@ func (c *Consumer) Run(ctx context.Context) error {
 				}
 			}(message.Partition, worker)
 		}
-
-		select {
-		case worker.messages <- message:
-		case <-fetchCtx.Done():
-			runErr = fetchCtx.Err()
-		}
-		if fetchCtx.Err() != nil {
-			break
-		}
+		worker.enqueue(message)
 	}
 
+	cancelLag()
+	lagGroup.Wait()
 	for _, worker := range workers {
-		close(worker.messages)
+		worker.close()
 	}
 	workerGroup.Wait()
 	select {
@@ -190,6 +267,8 @@ func (c *Consumer) processMessage(ctx context.Context, message kafka.Message) er
 		attribute.Int64("messaging.kafka.offset", message.Offset),
 	)
 	processCtx, cancel := context.WithTimeout(context.WithoutCancel(traceCtx), c.timeout)
+	stopAbort := context.AfterFunc(c.workCtx, cancel)
+	defer stopAbort()
 	defer cancel()
 	input, commandID, err := decodeCommand(message.Value)
 	if err == nil {
@@ -200,6 +279,7 @@ func (c *Consumer) processMessage(ctx context.Context, message kafka.Message) er
 				result = resultDuplicate
 			}
 			if err := c.commit(processCtx, message); err != nil {
+				c.metrics.OffsetCommitFailed(processCtx, "processed")
 				c.metrics.Consumed(processCtx, resultError)
 				c.logger.WarnContext(processCtx, "commit trip command offset failed; message may be redelivered",
 					"topic", message.Topic,
@@ -227,7 +307,6 @@ func (c *Consumer) processMessage(ctx context.Context, message kafka.Message) er
 		return errors.Join(err, dlqErr)
 	}
 
-	c.metrics.Consumed(processCtx, resultError)
 	c.logger.ErrorContext(processCtx, "trip command sent to DLQ",
 		"topic", message.Topic,
 		"partition", message.Partition,
@@ -235,15 +314,44 @@ func (c *Consumer) processMessage(ctx context.Context, message kafka.Message) er
 		"reason", reason,
 		"error", err,
 	)
-	if commitErr := c.commit(processCtx, message); commitErr != nil {
+	if commitErr := c.commitAfterDLQ(traceCtx, message); commitErr != nil {
+		c.metrics.Consumed(traceCtx, resultDLQ)
 		c.logger.WarnContext(processCtx, "commit trip command offset failed after DLQ delivery",
 			"topic", message.Topic,
 			"partition", message.Partition,
 			"offset", message.Offset,
 			"error", commitErr,
 		)
+		return commitErr
 	}
+	c.metrics.Consumed(traceCtx, resultDLQ)
 	return nil
+}
+
+// reportGroupLag периодически вычисляет отставание группы потребителей по сравнению с последними сообщениями в топике и отправляет метрики.
+func (c *Consumer) reportGroupLag(ctx context.Context) {
+	report := func() {
+		lag, err := c.reader.GroupLag(ctx)
+		if err != nil {
+			if ctx.Err() == nil {
+				c.logger.WarnContext(ctx, "read trip commands consumer group lag failed", "error", err)
+			}
+			return
+		}
+		c.metrics.Lag(ctx, lag)
+	}
+
+	report()
+	ticker := time.NewTicker(lagPollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			report()
+		}
+	}
 }
 
 // publishToDLQ публикует сообщение в DLQ с указанной причиной и ошибкой, повторяя попытки при неудаче.
@@ -282,9 +390,67 @@ func (c *Consumer) commit(ctx context.Context, message kafka.Message) error {
 	return nil
 }
 
+// commitAfterDLQ подтверждает обработку сообщения после отправки в DLQ, повторяя попытки при неудаче.
+func (c *Consumer) commitAfterDLQ(ctx context.Context, message kafka.Message) error {
+	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.timeout)
+	stopAbort := context.AfterFunc(c.workCtx, cancel)
+	defer stopAbort()
+	defer cancel()
+	if c.workCtx.Err() != nil {
+		cancel()
+	}
+
+	var lastErr error
+	for {
+		if lastErr = c.commit(commitCtx, message); lastErr == nil {
+			return nil
+		}
+		c.metrics.OffsetCommitFailed(commitCtx, "dlq")
+		if commitCtx.Err() != nil {
+			return errors.Join(lastErr, commitCtx.Err())
+		}
+
+		c.logger.WarnContext(commitCtx, "commit trip command offset failed after DLQ delivery; retrying",
+			"topic", message.Topic,
+			"partition", message.Partition,
+			"offset", message.Offset,
+			"error", lastErr,
+		)
+		timer := time.NewTimer(100 * time.Millisecond)
+		select {
+		case <-commitCtx.Done():
+			timer.Stop()
+			return errors.Join(lastErr, commitCtx.Err())
+		case <-timer.C:
+		}
+	}
+}
+
 // Close закрывает ресурсы Consumer, включая reader и DLQ publisher, объединяя возможные ошибки.
 func (c *Consumer) Close() error {
-	return errors.Join(c.reader.Close(), c.dlq.Close())
+	c.closeOnce.Do(func() {
+		c.cancelWork()
+		c.closeErr = errors.Join(c.closeReader(), c.dlq.Close())
+	})
+	return c.closeErr
+}
+
+// Abort прерывает обработку сообщений и асинхронно закрывает reader, чтобы разблокировать FetchMessage.
+func (c *Consumer) Abort() {
+	c.abortOnce.Do(func() {
+		c.cancelWork()
+		go func() {
+			_ = c.closeReader()
+		}()
+	})
+}
+
+// closeReader закрывает reader Consumer, гарантируя, что вызов будет выполнен только один раз.
+func (c *Consumer) closeReader() error {
+	c.readerClose.Do(func() {
+		c.readerCloseErr = c.reader.Close()
+	})
+	return c.readerCloseErr
 }
 
 // decodeCommand декодирует JSON-команду создания поездки из байтового массива.

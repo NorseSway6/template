@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sync"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc"
@@ -76,26 +77,46 @@ func (c *Container) Close() error {
 	c.positionScanner.Stop()
 	c.positionStreams.Close()
 	c.positionQueue.Close()
-	pushCloseErr := c.pushClient.Close()
-	eventsCloseErr := c.tripEvents.Close()
-	commandsCloseErr := c.tripCommands.Close()
 	defer c.cancelShutdown()
-	if ctx.Err() != nil {
-		err := fmt.Errorf("shutdown deadline exceeded; forcing process exit: %w", ctx.Err())
-		return errors.Join(err, pushCloseErr, eventsCloseErr, commandsCloseErr, c.positionMetrics.Shutdown(), c.shutdownOTel(ctx))
-	}
 
-	poolClosed := make(chan struct{})
+	closeTasks := []func() error{
+		c.pushClient.Close,
+		c.tripEvents.Close,
+		c.tripCommands.Close,
+		func() error {
+			c.pool.Close()
+			return nil
+		},
+		c.positionMetrics.Shutdown,
+		func() error { return c.shutdownOTel(ctx) },
+	}
+	taskErrors := make(chan error, len(closeTasks))
+	var closeGroup sync.WaitGroup
+	closeGroup.Add(len(closeTasks))
+	for _, closeTask := range closeTasks {
+		go func(closeTask func() error) {
+			defer closeGroup.Done()
+			taskErrors <- closeTask()
+		}(closeTask)
+	}
+	allClosed := make(chan struct{})
 	go func() {
-		c.pool.Close()
-		close(poolClosed)
+		closeGroup.Wait()
+		close(allClosed)
 	}()
-	select {
-	case <-poolClosed:
-	case <-ctx.Done():
-		err := fmt.Errorf("close database pool: %w", ctx.Err())
-		return errors.Join(err, pushCloseErr, eventsCloseErr, commandsCloseErr, c.positionMetrics.Shutdown(), c.shutdownOTel(ctx))
-	}
 
-	return errors.Join(pushCloseErr, eventsCloseErr, commandsCloseErr, c.positionMetrics.Shutdown(), c.shutdownOTel(ctx))
+	var closeErr error
+	remaining := len(closeTasks)
+	select {
+	case <-allClosed:
+		for range remaining {
+			closeErr = errors.Join(closeErr, <-taskErrors)
+		}
+		return closeErr
+	case <-ctx.Done():
+		return errors.Join(
+			fmt.Errorf("shutdown deadline exceeded; forcing process exit: %w", ctx.Err()),
+			closeErr,
+		)
+	}
 }

@@ -14,6 +14,7 @@ import (
 
 	"github.com/NorseSway6/template.git/internal/config"
 	tripcommands "github.com/NorseSway6/template.git/internal/consumer/tripcommands"
+	"github.com/NorseSway6/template.git/internal/domain/trip"
 	pushgateway "github.com/NorseSway6/template.git/internal/gateway/push"
 	grpcserver "github.com/NorseSway6/template.git/internal/grpc"
 	grpcpositioncreatehandler "github.com/NorseSway6/template.git/internal/grpc/positions/create"
@@ -71,6 +72,20 @@ type usecases struct {
 	finishTrip     *finishuc.Usecase
 	createPosition *positioncreateuc.Usecase
 	getPositions   *positiongetuc.Usecase
+}
+
+// positionSideEffects реализует побочные эффекты при обработке позиций.
+type positionSideEffects struct {
+	queue   *positions.Queue
+	streams *positionstream.Hub
+}
+
+func (e positionSideEffects) Cancel(tripID string) {
+	e.queue.Cancel(tripID)
+}
+
+func (e positionSideEffects) Publish(position *trip.Position) {
+	e.streams.Publish(position)
 }
 
 // newDependencies создает зависимости сервиса.
@@ -220,11 +235,14 @@ func newUsecases(deps *dependencies, now func() time.Time, logger *slog.Logger) 
 	createTrip := createuc.New(deps.tripRepo, deps.tx, now, uuid.NewString, deps.tripMetrics, logger)
 	getTrip := getuc.New(deps.tripRepo)
 	return usecases{
-		createTrip:     createTrip,
-		getTrip:        getTrip,
-		finishTrip:     finishuc.New(deps.tripRepo, deps.tx, now, deps.tripMetrics, deps.tripEvents, logger, deps.positionStreams),
-		createPosition: positioncreateuc.New(deps.tripRepo, deps.tx, now, deps.positionMetrics, deps.positionStreams),
-		getPositions:   positiongetuc.New(deps.tripRepo),
+		createTrip: createTrip,
+		getTrip:    getTrip,
+		finishTrip: finishuc.New(deps.tripRepo, deps.tx, now, deps.tripMetrics, deps.tripEvents, logger, deps.positionStreams),
+		createPosition: positioncreateuc.New(
+			deps.tripRepo, deps.tx, now, deps.positionMetrics,
+			positionSideEffects{queue: deps.positionQueue, streams: deps.positionStreams},
+		),
+		getPositions: positiongetuc.New(deps.tripRepo),
 	}
 }
 
@@ -265,7 +283,7 @@ func newGRPCServer(deps *dependencies, logger *slog.Logger, uc usecases) (*grpc.
 		grpccreatehandler.New(uc.createTrip),
 		grpcgethandler.New(uc.getTrip),
 		grpcfinishhandler.New(uc.finishTrip),
-		grpcpositioncreatehandler.New(uc.createPosition, deps.positionQueue),
+		grpcpositioncreatehandler.New(uc.createPosition),
 		grpcpositiongethandler.New(uc.getPositions),
 		grpcwatchpositions.New(uc.getTrip, deps.positionStreams),
 	)
@@ -280,7 +298,7 @@ func newGRPCServer(deps *dependencies, logger *slog.Logger, uc usecases) (*grpc.
 func newHTTPServer(cfg config.Config, logger *slog.Logger, deps *dependencies, uc usecases) *http.Server {
 	service := httpserver.NewServer(
 		createhandler.New(uc.createTrip),
-		positioncreatehandler.New(uc.createPosition, deps.positionQueue),
+		positioncreatehandler.New(uc.createPosition),
 		gethandler.New(uc.getTrip),
 		positiongethandler.New(uc.getPositions),
 		finishhandler.New(uc.finishTrip),

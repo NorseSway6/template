@@ -27,9 +27,9 @@ type commandIntegrationMetrics struct{}
 
 func (commandIntegrationMetrics) TripCreated(context.Context) {}
 
-func (commandIntegrationMetrics) Consumed(context.Context, string) {}
-
-func (commandIntegrationMetrics) Lag(context.Context, int64) {}
+func (commandIntegrationMetrics) Consumed(context.Context, string)           {}
+func (commandIntegrationMetrics) Lag(context.Context, int64)                 {}
+func (commandIntegrationMetrics) OffsetCommitFailed(context.Context, string) {}
 
 func TestCommandConsumedFromKafkaCreatesTripInDatabase(t *testing.T) {
 	brokers := os.Getenv("BROKER_BROKERS")
@@ -43,18 +43,16 @@ func TestCommandConsumedFromKafkaCreatesTripInDatabase(t *testing.T) {
 	defer cancel()
 	pool := setupIntegrationDB(t, ctx)
 
+	reader, err := kafkainfra.NewCommandReaderWithStartOffset(
+		brokers, topic, "trip-command-integration-"+uuid.NewString(), kafka.LastOffset,
+	)
+	if err != nil {
+		t.Fatalf("create command reader: %v", err)
+	}
 	addresses := strings.Split(brokers, ",")
 	for i := range addresses {
 		addresses[i] = strings.TrimSpace(addresses[i])
 	}
-	reader := kafka.NewReader(kafka.ReaderConfig{
-		Brokers:     addresses,
-		GroupID:     "trip-command-integration-" + uuid.NewString(),
-		Topic:       topic,
-		StartOffset: kafka.LastOffset,
-		MinBytes:    1,
-		MaxBytes:    10_000_000,
-	})
 	dlq, err := kafkainfra.NewDeadLetterProducer(brokers, dlqTopic)
 	if err != nil {
 		_ = reader.Close()

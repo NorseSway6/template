@@ -10,7 +10,11 @@ import (
 	"github.com/google/uuid"
 	"github.com/segmentio/kafka-go"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/propagation"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 
@@ -19,8 +23,18 @@ import (
 
 const (
 	testTripEventsTopic = "trip.events.v1"
+	testCommandsTopic   = "trip.commands.v1"
 	testTripID          = "trip-123"
 )
+
+func testPublishDuration(t *testing.T) metric.Float64Histogram {
+	t.Helper()
+	histogram, err := newPublishDurationMetric()
+	if err != nil {
+		t.Fatalf("newPublishDurationMetric() error = %v", err)
+	}
+	return histogram
+}
 
 type testMessageWriter struct {
 	messages []kafka.Message
@@ -44,9 +58,10 @@ func TestPublishTripCompletedWritesExpectedMessage(t *testing.T) {
 	occurredAt := time.Date(2026, 8, 24, 12, 19, 0, 0, time.FixedZone("local", 3*60*60))
 	writer := &testMessageWriter{}
 	producer := &TripCompletedProducer{
-		writer: writer,
-		topic:  testTripEventsTopic,
-		now:    func() time.Time { return occurredAt },
+		writer:   writer,
+		topic:    testTripEventsTopic,
+		now:      func() time.Time { return occurredAt },
+		duration: testPublishDuration(t),
 	}
 
 	err := producer.PublishTripCompleted(context.Background(), &trip.Trip{
@@ -118,6 +133,56 @@ func TestPublishTripCompletedWritesExpectedMessage(t *testing.T) {
 	}
 }
 
+func TestPublishTripCompletedRecordsDurationWithEventType(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	previousProvider := otel.GetMeterProvider()
+	otel.SetMeterProvider(provider)
+	t.Cleanup(func() {
+		otel.SetMeterProvider(previousProvider)
+		_ = provider.Shutdown(context.Background())
+	})
+
+	writer := &testMessageWriter{}
+	producer := &TripCompletedProducer{
+		writer: writer, topic: testTripEventsTopic, now: time.Now, duration: testPublishDuration(t),
+	}
+	finishedAt := time.Now()
+	if err := producer.PublishTripCompleted(context.Background(), &trip.Trip{
+		ID: testTripID, StartedAt: finishedAt, FinishedAt: &finishedAt,
+	}); err != nil {
+		t.Fatalf("PublishTripCompleted() error = %v", err)
+	}
+
+	var data metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &data); err != nil {
+		t.Fatalf("Collect() error = %v", err)
+	}
+	for _, scope := range data.ScopeMetrics {
+		for _, instrument := range scope.Metrics {
+			if instrument.Name != "tripgo.kafka.publish.duration" {
+				continue
+			}
+			histogram, ok := instrument.Data.(metricdata.Histogram[float64])
+			if !ok {
+				t.Fatalf("metric data = %T, want float64 histogram", instrument.Data)
+			}
+			if len(histogram.DataPoints) != 1 {
+				t.Fatalf("data points = %d, want 1", len(histogram.DataPoints))
+			}
+			point := histogram.DataPoints[0]
+			if got, _ := point.Attributes.Value(attribute.Key("event_type")); got.AsString() != tripCompletedEventType {
+				t.Errorf("event_type attribute = %q, want %q", got.AsString(), tripCompletedEventType)
+			}
+			if got, _ := point.Attributes.Value(attribute.Key("result")); got.AsString() != "success" {
+				t.Errorf("result attribute = %q, want success", got.AsString())
+			}
+			return
+		}
+	}
+	t.Fatal("Kafka publish duration metric was not recorded")
+}
+
 func TestPublishTripCompletedPropagatesW3CTraceContext(t *testing.T) {
 	previousProvider := otel.GetTracerProvider()
 	previousPropagator := otel.GetTextMapPropagator()
@@ -138,7 +203,9 @@ func TestPublishTripCompletedPropagatesW3CTraceContext(t *testing.T) {
 	})
 	parentCtx := trace.ContextWithRemoteSpanContext(context.Background(), parent)
 	writer := &testMessageWriter{}
-	producer := &TripCompletedProducer{writer: writer, topic: testTripEventsTopic, now: time.Now}
+	producer := &TripCompletedProducer{
+		writer: writer, topic: testTripEventsTopic, now: time.Now, duration: testPublishDuration(t),
+	}
 	finishedAt := time.Now()
 	if err := producer.PublishTripCompleted(parentCtx, &trip.Trip{
 		ID: testTripID, StartedAt: finishedAt, FinishedAt: &finishedAt,
@@ -166,9 +233,10 @@ func TestPublishTripCompletedReturnsWriteError(t *testing.T) {
 	wantErr := errors.New("broker unavailable")
 	writer := &testMessageWriter{err: wantErr}
 	producer := &TripCompletedProducer{
-		writer: writer,
-		topic:  testTripEventsTopic,
-		now:    time.Now,
+		writer:   writer,
+		topic:    testTripEventsTopic,
+		now:      time.Now,
+		duration: testPublishDuration(t),
 	}
 	finishedAt := time.Now()
 
@@ -226,12 +294,13 @@ func TestDeadLetterProducerCopiesMessageAndAddsHeaders(t *testing.T) {
 	occurredAt := time.Date(2026, 12, 6, 12, 30, 0, 0, time.UTC)
 	writer := &testMessageWriter{}
 	producer := &DeadLetterProducer{
-		writer: writer,
-		topic:  "trip.commands.v1.dlq",
-		now:    func() time.Time { return occurredAt },
+		writer:   writer,
+		topic:    "trip.commands.v1.dlq",
+		now:      func() time.Time { return occurredAt },
+		duration: testPublishDuration(t),
 	}
 	original := kafka.Message{
-		Topic:     "trip.commands.v1",
+		Topic:     testCommandsTopic,
 		Partition: 3,
 		Offset:    17,
 		Key:       []byte("driver-123"),

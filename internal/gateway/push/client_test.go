@@ -8,7 +8,10 @@ import (
 
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
@@ -150,6 +153,54 @@ func TestRequestPositionReturnsGRPCStatus(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRequestPositionDurationIncludesGRPCStatus(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	previousProvider := otel.GetMeterProvider()
+	otel.SetMeterProvider(provider)
+	t.Cleanup(func() {
+		otel.SetMeterProvider(previousProvider)
+		_ = provider.Shutdown(context.Background())
+	})
+
+	server := &testPushServer{
+		sendPush: func(context.Context, *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+			return nil, status.Error(codes.Unavailable, "push service unavailable")
+		},
+	}
+	client, err := New(startPushServer(t, server), time.Second)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	_ = client.RequestPosition(context.Background(), "trip-123", uuid.NewString())
+
+	var data metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &data); err != nil {
+		t.Fatalf("Collect() error = %v", err)
+	}
+	for _, scope := range data.ScopeMetrics {
+		for _, instrument := range scope.Metrics {
+			if instrument.Name != "tripgo.push.grpc_request.duration" {
+				continue
+			}
+			histogram, ok := instrument.Data.(metricdata.Histogram[float64])
+			if !ok {
+				t.Fatalf("metric data = %T, want float64 histogram", instrument.Data)
+			}
+			if len(histogram.DataPoints) != 1 {
+				t.Fatalf("data points = %d, want 1", len(histogram.DataPoints))
+			}
+			if got, _ := histogram.DataPoints[0].Attributes.Value(attribute.Key("grpc.status_code")); got.AsString() != codes.Unavailable.String() {
+				t.Errorf("grpc.status_code attribute = %q, want %s", got.AsString(), codes.Unavailable)
+			}
+			return
+		}
+	}
+	t.Fatal("Push gRPC duration metric was not recorded")
 }
 
 func TestRequestPositionHonorsTimeout(t *testing.T) {

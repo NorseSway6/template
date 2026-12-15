@@ -14,8 +14,7 @@ import (
 
 // Handler обрабатывает HTTP-запросы, связанные с созданием позиции.
 type Handler struct {
-	uc     usecase
-	cancel queueCanceller
+	uc usecase
 }
 
 type coordinatesRequest struct {
@@ -24,8 +23,8 @@ type coordinatesRequest struct {
 }
 
 // New создает новый Handler.
-func New(uc usecase, cancel queueCanceller) *Handler {
-	return &Handler{uc: uc, cancel: cancel}
+func New(uc usecase) *Handler {
+	return &Handler{uc: uc}
 }
 
 // CreatePosition обрабатывает HTTP-запрос на создание позиции.
@@ -41,8 +40,6 @@ func (h *Handler) CreatePosition(w http.ResponseWriter, r *http.Request, id api.
 		domainerror.WriteError(w, r, err)
 		return
 	}
-	h.cancel.Cancel(id.String())
-
 	body, err := toAPI(p)
 	if err != nil {
 		domainerror.WriteError(w, r, err)

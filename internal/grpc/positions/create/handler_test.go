@@ -29,11 +29,10 @@ func TestAddPosition(t *testing.T) {
 		RecordedAt: timestamppb.New(recordedAt),
 	}
 
-	t.Run("success saves position and cancels queued push", func(t *testing.T) {
+	t.Run("success saves position", func(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
 		uc := NewMockusecase(ctrl)
-		cancel := NewMockqueueCanceller(ctrl)
 		uc.EXPECT().Do(gomock.Any(), model.CreatePositionInput{
 			TripID:       tripID,
 			CurrentPoint: domaintrip.Point{Latitude: 59.9, Longitude: 30.3},
@@ -43,9 +42,8 @@ func TestAddPosition(t *testing.T) {
 			CurPoint:   domaintrip.Point{Latitude: 59.9, Longitude: 30.3},
 			RecordedAt: recordedAt,
 		}, nil)
-		cancel.EXPECT().Cancel(tripID)
 
-		got, err := New(uc, cancel).AddPosition(context.Background(), request)
+		got, err := New(uc).AddPosition(context.Background(), request)
 		if err != nil {
 			t.Fatalf("AddPosition() error = %v", err)
 		}
@@ -61,9 +59,8 @@ func TestAddPosition(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
 		uc := NewMockusecase(ctrl)
-		cancel := NewMockqueueCanceller(ctrl)
 
-		_, err := New(uc, cancel).AddPosition(context.Background(), &tripv1.AddPositionRequest{TripId: tripID})
+		_, err := New(uc).AddPosition(context.Background(), &tripv1.AddPositionRequest{TripId: tripID})
 		if status.Code(err) != codes.InvalidArgument {
 			t.Fatalf("status code = %s, want %s", status.Code(err), codes.InvalidArgument)
 		}
@@ -73,10 +70,9 @@ func TestAddPosition(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
 		uc := NewMockusecase(ctrl)
-		cancel := NewMockqueueCanceller(ctrl)
 		invalidTimestamp := &timestamppb.Timestamp{Seconds: 253402300800}
 
-		_, err := New(uc, cancel).AddPosition(context.Background(), &tripv1.AddPositionRequest{
+		_, err := New(uc).AddPosition(context.Background(), &tripv1.AddPositionRequest{
 			TripId: tripID,
 			Coordinates: &tripv1.Coordinates{
 				Latitude: 59.9, Longitude: 30.3,
@@ -92,10 +88,9 @@ func TestAddPosition(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
 		uc := NewMockusecase(ctrl)
-		cancel := NewMockqueueCanceller(ctrl)
 		uc.EXPECT().Do(gomock.Any(), gomock.Any()).Return(nil, domaintrip.ErrTripCompleted)
 
-		_, err := New(uc, cancel).AddPosition(context.Background(), request)
+		_, err := New(uc).AddPosition(context.Background(), request)
 		if status.Code(err) != codes.FailedPrecondition {
 			t.Fatalf("status code = %s, want %s", status.Code(err), codes.FailedPrecondition)
 		}
@@ -105,10 +100,9 @@ func TestAddPosition(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
 		uc := NewMockusecase(ctrl)
-		cancel := NewMockqueueCanceller(ctrl)
 		uc.EXPECT().Do(gomock.Any(), gomock.Any()).Return(nil, domaintrip.ErrTripNotFound)
 
-		_, err := New(uc, cancel).AddPosition(context.Background(), request)
+		_, err := New(uc).AddPosition(context.Background(), request)
 		if status.Code(err) != codes.NotFound {
 			t.Fatalf("status code = %s, want %s", status.Code(err), codes.NotFound)
 		}
@@ -118,10 +112,9 @@ func TestAddPosition(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
 		uc := NewMockusecase(ctrl)
-		cancel := NewMockqueueCanceller(ctrl)
 		uc.EXPECT().Do(gomock.Any(), gomock.Any()).Return(nil, nil)
 
-		_, err := New(uc, cancel).AddPosition(context.Background(), request)
+		_, err := New(uc).AddPosition(context.Background(), request)
 		if status.Code(err) != codes.Internal {
 			t.Fatalf("status code = %s, want %s", status.Code(err), codes.Internal)
 		}

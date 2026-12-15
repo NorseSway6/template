@@ -22,7 +22,8 @@ type (
 		PositionSaved(ctx context.Context)
 	}
 
-	positionPublisher interface {
+	positionEffects interface {
 		Publish(position *trip.Position)
+		Cancel(tripID string)
 	}
 )

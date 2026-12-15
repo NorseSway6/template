@@ -44,9 +44,10 @@ func (u testUsecase) DoFromCommand(ctx context.Context, input model.CreateTripIn
 }
 
 type testMetrics struct {
-	mu      sync.Mutex
-	results []string
-	lags    []int64
+	mu             sync.Mutex
+	results        []string
+	lags           []int64
+	commitFailures []string
 }
 
 func (m *testMetrics) Consumed(_ context.Context, result string) {
@@ -61,10 +62,20 @@ func (m *testMetrics) Lag(_ context.Context, lag int64) {
 	m.mu.Unlock()
 }
 
+func (m *testMetrics) OffsetCommitFailed(_ context.Context, stage string) {
+	m.mu.Lock()
+	m.commitFailures = append(m.commitFailures, stage)
+	m.mu.Unlock()
+}
+
 type testReader struct {
 	messages    chan kafka.Message
 	commits     chan kafka.Message
 	commitCalls chan struct{}
+	closed      chan struct{}
+	closeOnce   sync.Once
+	closeStart  chan struct{}
+	closeWait   chan struct{}
 	stats       kafka.ReaderStats
 	commitErr   error
 	closeErr    error
@@ -79,6 +90,7 @@ func newTestReader(messages ...kafka.Message) *testReader {
 		messages:    ch,
 		commits:     make(chan kafka.Message, len(messages)),
 		commitCalls: make(chan struct{}, len(messages)),
+		closed:      make(chan struct{}),
 	}
 }
 
@@ -86,13 +98,18 @@ func (r *testReader) FetchMessage(ctx context.Context) (kafka.Message, error) {
 	select {
 	case message := <-r.messages:
 		return message, nil
+	case <-r.closed:
+		return kafka.Message{}, io.EOF
 	case <-ctx.Done():
 		return kafka.Message{}, ctx.Err()
 	}
 }
 
-func (r *testReader) CommitMessages(_ context.Context, messages ...kafka.Message) error {
+func (r *testReader) CommitMessages(ctx context.Context, messages ...kafka.Message) error {
 	r.commitCalls <- struct{}{}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if r.commitErr != nil {
 		return r.commitErr
 	}
@@ -106,7 +123,18 @@ func (r *testReader) Stats() kafka.ReaderStats {
 	return r.stats
 }
 
+func (r *testReader) GroupLag(context.Context) (int64, error) {
+	return 0, nil
+}
+
 func (r *testReader) Close() error {
+	r.closeOnce.Do(func() {
+		close(r.closed)
+		if r.closeStart != nil {
+			close(r.closeStart)
+			<-r.closeWait
+		}
+	})
 	return r.closeErr
 }
 
@@ -302,8 +330,66 @@ func TestConsumerSendsInvalidCommandToDLQBeforeCommit(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
-	if len(metrics.results) != 1 || metrics.results[0] != resultError {
-		t.Errorf("consumed results = %v, want [%s]", metrics.results, resultError)
+	if len(metrics.results) != 1 || metrics.results[0] != resultDLQ {
+		t.Errorf("consumed results = %v, want [%s]", metrics.results, resultDLQ)
+	}
+}
+
+func TestConsumerCommitsToDLQWithFreshContextAfterProcessingTimeout(t *testing.T) {
+	message := kafka.Message{
+		Topic: testCommandsTopic, Partition: 2, Offset: 43, Value: []byte(validCommand),
+	}
+	reader := newTestReader(message)
+	dlq := newTestDLQ()
+	consumer, err := New(reader, dlq, testUsecase{
+		do: func(ctx context.Context, _ model.CreateTripInput, _ string) (*domaintrip.Trip, bool, error) {
+			<-ctx.Done()
+			return nil, false, ctx.Err()
+		},
+	}, &testMetrics{}, 20*time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer consumer.Close()
+
+	if err := consumer.processMessage(context.Background(), message); err != nil {
+		t.Fatalf("processMessage() error = %v", err)
+	}
+	if got := waitForMessage(t, dlq.messages); got.Offset != message.Offset {
+		t.Errorf("DLQ offset = %d, want %d", got.Offset, message.Offset)
+	}
+	if got := waitForMessage(t, reader.commits); got.Offset != message.Offset {
+		t.Errorf("committed offset = %d, want %d", got.Offset, message.Offset)
+	}
+}
+
+func TestConsumerDistinguishesDLQDeliveryFromOffsetCommitFailure(t *testing.T) {
+	message := kafka.Message{Topic: testCommandsTopic, Partition: 2, Offset: 44, Value: []byte(`{`)}
+	reader := newTestReader(message)
+	reader.commitErr = errors.New("broker unavailable")
+	dlq := newTestDLQ()
+	metrics := &testMetrics{}
+	consumer, err := New(reader, dlq, testUsecase{
+		do: func(context.Context, model.CreateTripInput, string) (*domaintrip.Trip, bool, error) {
+			return nil, false, nil
+		},
+	}, metrics, 20*time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer consumer.Close()
+
+	if err := consumer.processMessage(context.Background(), message); err == nil {
+		t.Fatal("processMessage() error = nil, want offset commit error")
+	}
+	if len(dlq.messages) != 1 {
+		t.Fatalf("DLQ messages = %d, want 1", len(dlq.messages))
+	}
+	if len(metrics.results) != 1 || metrics.results[0] != resultDLQ {
+		t.Errorf("consumed results = %v, want [%s]", metrics.results, resultDLQ)
+	}
+	if len(metrics.commitFailures) != 1 || metrics.commitFailures[0] != "dlq" {
+		t.Errorf("offset commit failures = %v, want [dlq]", metrics.commitFailures)
 	}
 }
 
@@ -469,5 +555,97 @@ func TestConsumerProcessesDifferentPartitionsConcurrently(t *testing.T) {
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatalf("Run() error = %v", err)
+	}
+}
+
+func TestConsumerSlowPartitionDoesNotBlockDispatchToOtherPartitions(t *testing.T) {
+	messages := []kafka.Message{
+		{Topic: testCommandsTopic, Partition: 0, Offset: 1, Value: []byte(validCommand)},
+		{Topic: testCommandsTopic, Partition: 0, Offset: 2, Value: []byte(validCommand)},
+		{Topic: testCommandsTopic, Partition: 0, Offset: 3, Value: []byte(validCommand)},
+		{Topic: testCommandsTopic, Partition: 1, Offset: 1, Value: []byte(validCommand)},
+	}
+	reader := newTestReader(messages...)
+	entered := make(chan struct{}, len(messages))
+	release := make(chan struct{})
+	consumer := newTestConsumer(t, reader, newTestDLQ(), testUsecase{
+		do: func(context.Context, model.CreateTripInput, string) (*domaintrip.Trip, bool, error) {
+			entered <- struct{}{}
+			<-release
+			return &domaintrip.Trip{}, false, nil
+		},
+	}, &testMetrics{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- consumer.Run(ctx) }()
+
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("consumer did not start the first partition-0 command")
+	}
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		close(release)
+		cancel()
+		t.Fatal("partition 1 command was blocked behind queued partition 0 commands")
+	}
+
+	close(release)
+	for range len(messages) {
+		waitForMessage(t, reader.commits)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+}
+
+func TestConsumerAbortCancelsInFlightCommand(t *testing.T) {
+	reader := newTestReader(kafka.Message{
+		Topic: testCommandsTopic, Partition: 0, Offset: 1, Value: []byte(validCommand),
+	})
+	reader.closeStart = make(chan struct{})
+	reader.closeWait = make(chan struct{})
+	defer close(reader.closeWait)
+	entered := make(chan struct{})
+	consumer := newTestConsumer(t, reader, newTestDLQ(), testUsecase{
+		do: func(ctx context.Context, _ model.CreateTripInput, _ string) (*domaintrip.Trip, bool, error) {
+			close(entered)
+			<-ctx.Done()
+			return nil, false, ctx.Err()
+		},
+	}, &testMetrics{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- consumer.Run(ctx) }()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("consumer did not start command processing")
+	}
+
+	cancel()
+	consumer.Abort()
+	select {
+	case <-reader.closeStart:
+	case <-time.After(time.Second):
+		t.Fatal("Abort() did not start closing the reader")
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run() error = %v, want nil on cancellation", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Abort() did not cancel the in-flight command")
+	}
+	select {
+	case <-reader.closed:
+	case <-time.After(time.Second):
+		t.Fatal("Abort() did not close the reader")
 	}
 }

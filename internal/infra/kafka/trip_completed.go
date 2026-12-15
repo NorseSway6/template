@@ -9,6 +9,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/segmentio/kafka-go"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 
 	"github.com/NorseSway6/template.git/internal/domain/trip"
 )
@@ -23,9 +25,10 @@ type messageWriter interface {
 
 // TripCompletedProducer представляет продюсер событий завершения поездки в Kafka.
 type TripCompletedProducer struct {
-	writer messageWriter
-	topic  string
-	now    func() time.Time
+	writer   messageWriter
+	topic    string
+	now      func() time.Time
+	duration metric.Float64Histogram
 }
 
 // tripCompletedEvent представляет структуру события завершения поездки.
@@ -56,6 +59,10 @@ func NewTripCompletedProducer(brokers, topic string) (*TripCompletedProducer, er
 	if strings.TrimSpace(topic) == "" {
 		return nil, fmt.Errorf("trip events topic is required")
 	}
+	duration, err := newPublishDurationMetric()
+	if err != nil {
+		return nil, fmt.Errorf("create Kafka publish duration metric: %w", err)
+	}
 
 	return &TripCompletedProducer{
 		writer: &kafka.Writer{
@@ -63,8 +70,9 @@ func NewTripCompletedProducer(brokers, topic string) (*TripCompletedProducer, er
 			Balancer:     &kafka.Hash{},
 			RequiredAcks: kafka.RequireAll,
 		},
-		topic: topic,
-		now:   time.Now,
+		topic:    topic,
+		now:      time.Now,
+		duration: duration,
 	}, nil
 }
 
@@ -102,12 +110,21 @@ func (p *TripCompletedProducer) PublishTripCompleted(ctx context.Context, finish
 		{Key: "content-type", Value: []byte("application/json")},
 	}
 	headers = injectTraceHeaders(publishCtx, headers)
+	startedAt := time.Now()
 	err = p.writer.WriteMessages(publishCtx, kafka.Message{
 		Topic:   p.topic,
 		Key:     []byte(finishedTrip.ID),
 		Value:   value,
 		Headers: headers,
 	})
+	result := "success"
+	if err != nil {
+		result = "error"
+	}
+	recordPublishDuration(
+		p.duration, publishCtx, time.Since(startedAt), p.topic, result,
+		attribute.String("event_type", tripCompletedEventType),
+	)
 	if err != nil {
 		return fmt.Errorf("write trip completed event to Kafka: %w", err)
 	}

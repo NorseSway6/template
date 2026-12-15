@@ -12,13 +12,12 @@ const requiredFieldReason = "is required"
 
 // Handler обрабатывает gRPC-запросы, связанные с созданием позиции.
 type Handler struct {
-	uc     usecase
-	cancel queueCanceller
+	uc usecase
 }
 
 // New создает новый Handler.
-func New(uc usecase, cancel queueCanceller) *Handler {
-	return &Handler{uc: uc, cancel: cancel}
+func New(uc usecase) *Handler {
+	return &Handler{uc: uc}
 }
 
 // AddPosition сохраняет координату поездки.
@@ -49,7 +48,6 @@ func (h *Handler) AddPosition(ctx context.Context, req *tripv1.AddPositionReques
 	if err != nil {
 		return nil, domainerror.WriteError(ctx, err)
 	}
-	h.cancel.Cancel(req.TripId)
 
 	return result, nil
 }

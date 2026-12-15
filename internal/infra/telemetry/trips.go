@@ -45,5 +45,8 @@ func (t *TripMetrics) TripCompleted(ctx context.Context) {
 
 // EventPublished увеличивает счетчик опубликованных событий на 1.
 func (t *TripMetrics) EventPublished(ctx context.Context, result string) {
-	t.published.Add(ctx, 1, metric.WithAttributes(attribute.String("result", result)))
+	t.published.Add(ctx, 1, metric.WithAttributes(
+		attribute.String("event_type", "trip.completed"),
+		attribute.String("result", result),
+	))
 }

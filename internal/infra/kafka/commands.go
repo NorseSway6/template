@@ -7,17 +7,25 @@ import (
 	"time"
 
 	"github.com/segmentio/kafka-go"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 )
 
 // DeadLetterProducer представляет продюсер для отправки сообщений в DLQ.
 type DeadLetterProducer struct {
-	writer messageWriter
-	topic  string
-	now    func() time.Time
+	writer   messageWriter
+	topic    string
+	now      func() time.Time
+	duration metric.Float64Histogram
 }
 
-// NewCommandReader создает новый kafka.Reader для чтения команд из Kafka.
-func NewCommandReader(brokers, topic, group string) (*kafka.Reader, error) {
+// NewCommandReader создает reader для чтения команд из Kafka с начальным offset первого сообщения.
+func NewCommandReader(brokers, topic, group string) (*CommandReader, error) {
+	return NewCommandReaderWithStartOffset(brokers, topic, group, kafka.FirstOffset)
+}
+
+// NewCommandReaderWithStartOffset создает reader команд с заданным начальным offset.
+func NewCommandReaderWithStartOffset(brokers, topic, group string, startOffset int64) (*CommandReader, error) {
 	addresses, err := parseBrokers(brokers)
 	if err != nil {
 		return nil, err
@@ -28,19 +36,28 @@ func NewCommandReader(brokers, topic, group string) (*kafka.Reader, error) {
 	if strings.TrimSpace(group) == "" {
 		return nil, fmt.Errorf("trip commands consumer group is required")
 	}
+	if startOffset != kafka.FirstOffset && startOffset != kafka.LastOffset {
+		return nil, fmt.Errorf("trip commands start offset must be FirstOffset or LastOffset")
+	}
 
-	reader := kafka.NewReader(kafka.ReaderConfig{
-		Brokers:                addresses,
-		GroupID:                group,
-		Topic:                  topic,
-		CommitInterval:         0,
-		WatchPartitionChanges:  true,
-		PartitionWatchInterval: 5 * time.Second,
-		QueueCapacity:          32,
-		MinBytes:               1,
-		MaxBytes:               10_000_000,
-	})
-	return reader, nil
+	return &CommandReader{
+		reader: kafka.NewReader(kafka.ReaderConfig{
+			Brokers:                addresses,
+			GroupID:                group,
+			Topic:                  topic,
+			StartOffset:            startOffset,
+			CommitInterval:         0,
+			WatchPartitionChanges:  true,
+			PartitionWatchInterval: 5 * time.Second,
+			QueueCapacity:          32,
+			MinBytes:               1,
+			MaxBytes:               10_000_000,
+		}),
+		client:      &kafka.Client{Addr: kafka.TCP(addresses...), Timeout: commandLagQueryTimeout},
+		topic:       topic,
+		groupID:     group,
+		startOffset: startOffset,
+	}, nil
 }
 
 // NewDeadLetterProducer создает новый DeadLetterProducer для отправки сообщений в DLQ.
@@ -52,6 +69,10 @@ func NewDeadLetterProducer(brokers, topic string) (*DeadLetterProducer, error) {
 	if strings.TrimSpace(topic) == "" {
 		return nil, fmt.Errorf("trip commands DLQ topic is required")
 	}
+	duration, err := newPublishDurationMetric()
+	if err != nil {
+		return nil, fmt.Errorf("create Kafka publish duration metric: %w", err)
+	}
 
 	return &DeadLetterProducer{
 		writer: &kafka.Writer{
@@ -59,8 +80,9 @@ func NewDeadLetterProducer(brokers, topic string) (*DeadLetterProducer, error) {
 			Balancer:     &kafka.Hash{},
 			RequiredAcks: kafka.RequireAll,
 		},
-		topic: topic,
-		now:   time.Now,
+		topic:    topic,
+		now:      time.Now,
+		duration: duration,
 	}, nil
 }
 
@@ -85,7 +107,16 @@ func (p *DeadLetterProducer) Publish(ctx context.Context, original kafka.Message
 	var publishErr error
 	defer func() { endPublishSpan(span, publishErr) }()
 	message.Headers = injectTraceHeaders(publishCtx, message.Headers)
+	startedAt := time.Now()
 	publishErr = p.writer.WriteMessages(publishCtx, message)
+	result := "success"
+	if publishErr != nil {
+		result = "error"
+	}
+	recordPublishDuration(
+		p.duration, publishCtx, time.Since(startedAt), p.topic, result,
+		attribute.String("message_type", "trip.command.dlq"),
+	)
 	if publishErr != nil {
 		return fmt.Errorf("write command to DLQ: %w", publishErr)
 	}

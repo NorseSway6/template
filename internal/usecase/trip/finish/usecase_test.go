@@ -17,6 +17,37 @@ import (
 )
 
 func TestUsecaseDo(t *testing.T) {
+	t.Run("closes position stream using normalized trip ID", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		repo := NewMocktripRepository(ctrl)
+		tx := NewMocktxManager(ctrl)
+		metrics := NewMockmetrics(ctrl)
+		events := NewMockeventPublisher(ctrl)
+		streams := NewMockpositionStreamCloser(ctrl)
+		now := time.Date(2024, 3, 4, 5, 6, 7, 0, time.UTC)
+		canonicalID := "abcdefab-cdef-4abc-8def-abcdefabcdef"
+		upperID := "ABCDEFAB-CDEF-4ABC-8DEF-ABCDEFABCDEF"
+		activeTrip := &trip.Trip{ID: canonicalID, Status: trip.StatusActive}
+		uc := New(
+			repo, tx, func() time.Time { return now }, metrics, events,
+			telemetry.NewJSONLogger(slog.LevelInfo, "test", io.Discard), streams,
+		)
+
+		tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(ctx context.Context, fn func(context.Context) error) error { return fn(ctx) },
+		)
+		repo.EXPECT().GetByID(gomock.Any(), upperID).Return(activeTrip, nil)
+		repo.EXPECT().Save(gomock.Any(), activeTrip).Return(nil)
+		streams.EXPECT().CloseTrip(canonicalID)
+		metrics.EXPECT().TripCompleted(gomock.Any())
+		events.EXPECT().PublishTripCompleted(gomock.Any(), activeTrip).Return(nil)
+		metrics.EXPECT().EventPublished(gomock.Any(), "success")
+
+		if _, err := uc.Do(context.Background(), upperID); err != nil {
+			t.Fatalf("Do() error = %v", err)
+		}
+	})
+
 	t.Run("success", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		repo := NewMocktripRepository(ctrl)

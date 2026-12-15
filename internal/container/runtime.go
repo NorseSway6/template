@@ -90,6 +90,9 @@ func (c *Container) shutdown(r *runtime, runErr error) error {
 	r.cancelCommands()
 	c.positionStreams.Close()
 	commandsErr := waitForShutdown(shutdownCtx, r.commandsDone, "stop trip commands consumer")
+	if commandsErr != nil {
+		c.tripCommands.Abort()
+	}
 	shutdownErr := c.shutdownHTTP(shutdownCtx)
 	grpcShutdownErr := c.shutdownGRPC(shutdownCtx)
 

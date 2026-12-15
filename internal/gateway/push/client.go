@@ -27,6 +27,7 @@ type Client struct {
 	conn     *grpc.ClientConn
 	timeout  time.Duration
 	requests metric.Int64Counter
+	duration metric.Float64Histogram
 }
 
 // New создает gRPC-клиент Push Service и переиспользуемое соединение.
@@ -42,6 +43,13 @@ func New(address string, timeout time.Duration) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create push gRPC request metric: %w", err)
 	}
+	duration, err := otel.Meter("tripgo/gateway/push").Float64Histogram(
+		"tripgo.push.grpc_request.duration",
+		metric.WithUnit("s"),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create push gRPC duration metric: %w", err)
+	}
 
 	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
@@ -53,6 +61,7 @@ func New(address string, timeout time.Duration) (*Client, error) {
 		conn:     conn,
 		timeout:  timeout,
 		requests: requests,
+		duration: duration,
 	}, nil
 }
 
@@ -76,6 +85,7 @@ func (c *Client) RequestPosition(ctx context.Context, tripID, driverID string) e
 		attribute.String("rpc.method", pushv1.PushService_SendPush_FullMethodName),
 	)
 	ctx = injectTraceMetadata(ctx)
+	startedAt := time.Now()
 	_, err := c.client.SendPush(ctx, &pushv1.SendPushRequest{
 		RequestId:   uuid.NewString(),
 		RecipientId: driverID,
@@ -83,6 +93,9 @@ func (c *Client) RequestPosition(ctx context.Context, tripID, driverID string) e
 		Data:        map[string]string{"trip_id": tripID},
 	})
 	code := status.Code(err)
+	c.duration.Record(ctx, time.Since(startedAt).Seconds(),
+		metric.WithAttributes(attribute.String("grpc.status_code", code.String())),
+	)
 	span.SetAttributes(attribute.String("rpc.grpc.status_code", code.String()))
 	if err != nil {
 		span.RecordError(err)

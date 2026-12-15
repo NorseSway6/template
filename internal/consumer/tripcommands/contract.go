@@ -16,7 +16,7 @@ type createTripUsecase interface {
 type reader interface {
 	FetchMessage(ctx context.Context) (kafka.Message, error)
 	CommitMessages(ctx context.Context, messages ...kafka.Message) error
-	Stats() kafka.ReaderStats
+	GroupLag(ctx context.Context) (int64, error)
 	Close() error
 }
 
@@ -28,4 +28,5 @@ type deadLetterPublisher interface {
 type metrics interface {
 	Consumed(ctx context.Context, result string)
 	Lag(ctx context.Context, lag int64)
+	OffsetCommitFailed(ctx context.Context, stage string)
 }

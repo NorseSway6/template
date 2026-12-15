@@ -63,7 +63,7 @@ func (u *Usecase) Do(ctx context.Context, tripID string) (*trip.Trip, error) {
 
 	if err == nil {
 		if u.streams != nil {
-			u.streams.CloseTrip(tripID)
+			u.streams.CloseTrip(finishedTrip.ID)
 		}
 		u.metrics.TripCompleted(ctx)
 		u.logger.InfoContext(ctx, "trip completed",
