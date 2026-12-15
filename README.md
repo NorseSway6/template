@@ -54,6 +54,13 @@ POSITION_WORKERS=4
 POSITION_QUEUE_SIZE=100
 PUSH_HTTP_URL=http://localhost:23809
 PUSH_REQUEST_TIMEOUT=1s
+GRPC_ADDR=:9091
+PUSH_GRPC_ADDR=localhost:24905
+BROKER_BROKERS=localhost:24092
+TRIP_EVENTS_TOPIC=trip.events.v1
+TRIP_COMMANDS_TOPIC=trip.commands.v1
+TRIP_COMMANDS_DLQ_TOPIC=trip.commands.v1.dlq
+CONSUMER_GROUP=trip-service
 ```
 
 ## Тестирование
@@ -102,6 +109,78 @@ make test
 - Реализована выборка батчами вместо одного запроса на все поездки (\*)
 - Реализована приоритетная очередь вместо FIFO-канала (\*)
 
+**ЛР4:**
+
+- Описан proto сервиса поездок
+- Поднять gRPC-сервер рядом с HTTP над одним usecase
+- Гейтвей Push Service переведен с HTTP на gRPC
+- Добавлена публикация TripCompletedEvent в trip.events.v1 при завершении поездки
+- Добавлено потребление CreateTripCommand из trip.commands.v1 и создавание по нему поездки идемпотентно
+- Реализован DLQ для необрабатываемых сообщений
+- Добавлены новые метрики
+- Добавлены новые тесты на конкурентность
+- Добавлена сквозная трассировка через gRPC и Kafka (\*)
+- Реализована подписка на координаты поездки (\*)
+
+## gRPC и Kafka
+
+### gRPC методы
+
+Сервис TripService доступен по `GRPC_ADDR`. HTTP API продолжает работать, оба транспорта используют одни usecase.
+
+| Метод                                                                     | Назначение                        |
+| ------------------------------------------------------------------------- | --------------------------------- |
+| `CreateTrip(CreateTripRequest) returns (Trip)`                            | Создать поездку                   |
+| `GetTrip(GetTripRequest) returns (Trip)`                                  | Получить поездку                  |
+| `FinishTrip(FinishTripRequest) returns (Trip)`                            | Завершить поездку                 |
+| `AddPosition(AddPositionRequest) returns (Position)`                      | Сохранить координату              |
+| `ListPositions(ListPositionsRequest) returns (ListPositionsResponse)`     | Получить маршрут поездки          |
+| `WatchTripPositions(WatchTripPositionsRequest) returns (stream Position)` | Получать новые координаты потоком |
+
+`WatchTripPositions` отправляет каждую сохраненную координату всем активным
+подписчикам поездки. Поток закрывается после завершения поездки или остановки
+сервиса. Если буфер конкретного подписчика переполнен, то его соединение
+завершается со статусом `RESOURCE_EXHAUSTED`.
+
+Для сквозной трассировки сервис передает W3C TraceContext в gRPC metadata и в
+Kafka headers (`traceparent`/`tracestate`). Kafka producer создает span
+`publish`, а consumer продолжает trace из заголовков входного сообщения.
+
+### gRPC ошибки
+
+| Причина                                         | gRPC status           |
+| ----------------------------------------------- | --------------------- |
+| Невалидный запрос или доменная ошибка валидации | `INVALID_ARGUMENT`    |
+| Поездка не найдена (`ErrTripNotFound`)          | `NOT_FOUND`           |
+| Поездка уже завершена (`ErrTripCompleted`)      | `FAILED_PRECONDITION` |
+| Водитель уже занят (`ErrDriverBusy`)            | `ALREADY_EXISTS`      |
+| Любая другая внутренняя ошибка                  | `INTERNAL`            |
+
+Для `INTERNAL` клиент получает общее сообщение без деталей исходной ошибки.
+
+### Kafka-топики
+
+Топики и брокеры настраиваются переменными `BROKER_BROKERS`,
+`TRIP_EVENTS_TOPIC`, `TRIP_COMMANDS_TOPIC`, `TRIP_COMMANDS_DLQ_TOPIC` и
+`CONSUMER_GROUP`.
+
+| Топик                  | Направление и сообщение                                                            | Ключ                                                              | Заголовки                                                                                                                                   |
+| ---------------------- | ---------------------------------------------------------------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `trip.events.v1`       | Сервис публикует JSON `TripCompletedEvent` после завершения поездки                | `trip_id`                                                         | `event_type: trip.completed`, `event_id`, `content-type: application/json`                                                                  |
+| `trip.commands.v1`     | Сервис читает JSON `CreateTripCommand`; consumer group по умолчанию `trip-service` | `driver_id` - сохраняет порядок команд одного водителя в партиции | Входное сообщение может содержать `content-type: application/json`; валидируется JSON-тело                                                  |
+| `trip.commands.v1.dlq` | Сервис публикует исходные команды, которые не удалось обработать                   | Исходный ключ, обычно `driver_id`                                 | Исходные заголовки плюс `dlq.reason`, `dlq.error`, `dlq.original_topic`, `dlq.original_partition`, `dlq.original_offset`, `dlq.occurred_at` |
+
+### Обработка ошибок consumer
+
+Consumer коммитит offset вручную только после успешной обработки команды, обнаружения повтора или успешной отправки исходного сообщения в DLQ. `command_id` и новая поездка записываются атомарно в одной транзакции. Поэтому повторная доставка уже обработанной команды не создает вторую поездку.
+
+Если JSON, обязательные поля, UUID, время или бизнес-валидация неверны либо usecase возвращает ошибку, то команда направляется в DLQ. Consumer не повторяет создание поездки, повторяется только отправка в DLQ с паузой, пока она не завершится или не будет отменен контекст consumer. После подтвержденной публикации в DLQ offset коммитится, чтобы ошибочная команда не останавливала партицию. Если DLQ недоступен до остановки consumer, то offset исходной команды не коммитится. После перезапуска сообщение может быть доставлено повторно. Если публикация в DLQ прошла, но commit offset не удался, то при повторной доставке в DLQ может появиться дубликат.
+
+### Где может потеряться событие
+
+При завершении поездки сначала коммитится изменение в PostgreSQL, и только после этого сервис публикует `TripCompletedEvent` в Kafka. Эти действия не объединены транзакцией, значит если процесс упадет или Kafka окажется недоступна после коммита поездки, то поездка останется завершенной, а событие может не попасть в `trip.events.v1`. Ошибка публикации логируется и учитывается как `tripgo.events.published{result="error"}`, но это не отменяет завершение поездки и
+не возвращается клиенту как ошибка. Автоматического повтора публикации нет.
+
 ## Решения
 
 Используется уровень изоляции Read Committed, так как он дает хорошую производительность и обеспечивает защиту на уровне СУБД.
@@ -110,7 +189,7 @@ make test
 
 Запрет двух активных поездок у одного водителя реализован на уровне СУБД с помощью частичного уникального индекса.
 
-Доменные ошибки переводятся в HTTP в одном месте. Неизвестные ошибки дают 500 без деталей, причина пишется в спан.
+Доменные ошибки переводятся в HTTP и gRPC-ответы в соответствующих транспортных слоях. Неизвестные ошибки дают 500 или `INTERNAL` без деталей, а причина остается в логах.
 
 HTTP-таймауты вынесены в конфиг с дефолтами и проверкой на положительное значение.
 
@@ -123,16 +202,32 @@ cmd/
   service/main.go             читает конфиг, собирает контейнер, запускает, ждёт сигнала
 internal/
   config/                     разбор и валидация env
+  consumer/
   container/                  создаёт все зависимости и связывает их между собой
   domain/                     доменные правила, ничего не знает про инфраструктуру
     trip/                     поездка: статусы и переходы, правила, ошибки домена
   model/                      структуры, которые ходят между слоями
+  positionstream/             подписка на координаты поездки
   usecase/
     trip/
       create/                 usecase.go, contract.go, usecase_test.go, mocks_test.go
       get/
       finish/
+  grpc/                       транспорт, пакет на ручку, server.go, contract.go
+    trip/
+      create/                 handler.go, contract.go, convert.go, mocks_test.go
+      get/
+      watch/
+    trip/
+      create/                 handler.go, contract.go, convert.go, mocks_test.go
+      get/
+      finish/
+    domainerror/              маппинг доменной ошибки в gRPC-ответ, одно место
+    middleware/
   http/                       транспорт, пакет на ручку, server.go, contract.go
+    positions/
+      create/                 handler.go, contract.go, convert.go, mocks_test.go
+      get/
     trip/
       create/                 handler.go, contract.go, convert.go, mocks_test.go
       get/
@@ -145,6 +240,7 @@ internal/
     postgres/                 пул pgx
       transaction/            менеджер транзакций
     telemetry/                инициализация OpenTelemetry и slog
+    kafka/                    продюсер
   generated/                  сгенерированный по OpenAPI код
   worker/
     positions/                сканер, очередь и воркеры

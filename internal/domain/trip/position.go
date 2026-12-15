@@ -17,16 +17,9 @@ type Position struct {
 
 // NewPosition создает новый экземпляр Position с валидацией входных данных.
 func NewPosition(tripID string, curPoint Point, recordedAt, now time.Time) (*Position, error) {
-	for _, field := range []struct {
-		name  string
-		value string
-	}{
-		{name: "trip_id", value: tripID},
-	} {
-		parsedID, err := uuid.Parse(field.value)
-		if err != nil || parsedID == uuid.Nil {
-			return nil, &ValidationError{Field: field.name, Reason: "must be a non-zero UUID"}
-		}
+	parsedTripID, err := uuid.Parse(tripID)
+	if err != nil || parsedTripID == uuid.Nil {
+		return nil, &ValidationError{Field: "trip_id", Reason: "must be a non-zero UUID"}
 	}
 
 	if err := curPoint.validate("current_point"); err != nil {
@@ -37,7 +30,7 @@ func NewPosition(tripID string, curPoint Point, recordedAt, now time.Time) (*Pos
 	}
 
 	return &Position{
-		TripID:     tripID,
+		TripID:     parsedTripID.String(),
 		CurPoint:   curPoint,
 		RecordedAt: recordedAt,
 		CreatedAt:  now,

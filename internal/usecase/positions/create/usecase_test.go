@@ -25,7 +25,7 @@ func TestUsecaseDo(t *testing.T) {
 		repo := NewMocktripRepository(ctrl)
 		tx := NewMocktxManager(ctrl)
 		metrics := NewMockmetrics(ctrl)
-		uc := New(repo, tx, func() time.Time { return now }, metrics)
+		uc := New(repo, tx, func() time.Time { return now }, metrics, nil)
 
 		invalid := input
 		invalid.CurrentPoint.Latitude = 91
@@ -49,7 +49,7 @@ func TestUsecaseDo(t *testing.T) {
 		tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(
 			func(ctx context.Context, fn func(context.Context) error) error { return fn(ctx) },
 		)
-		uc := New(repo, tx, func() time.Time { return now }, metrics)
+		uc := New(repo, tx, func() time.Time { return now }, metrics, nil)
 
 		position, err := uc.Do(context.Background(), input)
 		if position != nil || !errors.Is(err, lookupErr) {
@@ -67,7 +67,7 @@ func TestUsecaseDo(t *testing.T) {
 		tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(
 			func(ctx context.Context, fn func(context.Context) error) error { return fn(ctx) },
 		)
-		uc := New(repo, tx, func() time.Time { return now }, metrics)
+		uc := New(repo, tx, func() time.Time { return now }, metrics, nil)
 
 		position, err := uc.Do(context.Background(), input)
 		if position != nil || !errors.Is(err, trip.ErrTripCompleted) {
@@ -80,6 +80,7 @@ func TestUsecaseDo(t *testing.T) {
 		repo := NewMocktripRepository(ctrl)
 		tx := NewMocktxManager(ctrl)
 		metrics := NewMockmetrics(ctrl)
+		effects := NewMockpositionEffects(ctrl)
 		saveErr := errors.New("save failed")
 		repo.EXPECT().GetByID(gomock.Any(), input.TripID).
 			Return(&trip.Trip{ID: input.TripID, Status: trip.StatusActive}, nil)
@@ -87,7 +88,9 @@ func TestUsecaseDo(t *testing.T) {
 		tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(
 			func(ctx context.Context, fn func(context.Context) error) error { return fn(ctx) },
 		)
-		uc := New(repo, tx, func() time.Time { return now }, metrics)
+		effects.EXPECT().Cancel(gomock.Any()).Times(0)
+		effects.EXPECT().Publish(gomock.Any()).Times(0)
+		uc := New(repo, tx, func() time.Time { return now }, metrics, effects)
 
 		position, err := uc.Do(context.Background(), input)
 		if position != nil || !errors.Is(err, saveErr) {
@@ -102,7 +105,7 @@ func TestUsecaseDo(t *testing.T) {
 		metrics := NewMockmetrics(ctrl)
 		txErr := errors.New("transaction failed")
 		tx.EXPECT().Do(gomock.Any(), gomock.Any()).Return(txErr)
-		uc := New(repo, tx, func() time.Time { return now }, metrics)
+		uc := New(repo, tx, func() time.Time { return now }, metrics, nil)
 
 		position, err := uc.Do(context.Background(), input)
 		if position != nil || !errors.Is(err, txErr) {
@@ -130,7 +133,7 @@ func TestUsecaseDo(t *testing.T) {
 			func(ctx context.Context, fn func(context.Context) error) error { return fn(ctx) },
 		)
 		metrics.EXPECT().PositionSaved(gomock.Any())
-		uc := New(repo, tx, func() time.Time { return now }, metrics)
+		uc := New(repo, tx, func() time.Time { return now }, metrics, nil)
 
 		position, err := uc.Do(context.Background(), input)
 		if err != nil {
@@ -138,6 +141,50 @@ func TestUsecaseDo(t *testing.T) {
 		}
 		if position == nil || position.TripID != input.TripID {
 			t.Fatalf("Do() position = %#v, want saved position for trip %q", position, input.TripID)
+		}
+	})
+
+	t.Run("normalizes trip ID before repository, queue, and stream operations", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		repo := NewMocktripRepository(ctrl)
+		tx := NewMocktxManager(ctrl)
+		metrics := NewMockmetrics(ctrl)
+		effects := NewMockpositionEffects(ctrl)
+
+		upperTripID := "ABCDEFAB-CDEF-4ABC-8DEF-ABCDEFABCDEF"
+		lowerTripID := "abcdefab-cdef-4abc-8def-abcdefabcdef"
+		upperInput := input
+		upperInput.TripID = upperTripID
+		repo.EXPECT().GetByID(gomock.Any(), lowerTripID).
+			Return(&trip.Trip{ID: lowerTripID, Status: trip.StatusActive}, nil)
+		repo.EXPECT().SavePosition(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, position *trip.Position) error {
+				if position.TripID != lowerTripID {
+					t.Errorf("saved position trip ID = %q, want normalized %q", position.TripID, lowerTripID)
+				}
+				return nil
+			},
+		)
+		tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(ctx context.Context, fn func(context.Context) error) error { return fn(ctx) },
+		)
+		metrics.EXPECT().PositionSaved(gomock.Any())
+		effects.EXPECT().Cancel(lowerTripID)
+		effects.EXPECT().Publish(gomock.Any()).Do(
+			func(position *trip.Position) {
+				if position.TripID != lowerTripID {
+					t.Errorf("published position trip ID = %q, want normalized %q", position.TripID, lowerTripID)
+				}
+			},
+		)
+
+		uc := New(repo, tx, func() time.Time { return now }, metrics, effects)
+		position, err := uc.Do(context.Background(), upperInput)
+		if err != nil {
+			t.Fatalf("Do() error = %v", err)
+		}
+		if position.TripID != lowerTripID {
+			t.Errorf("Do() trip ID = %q, want normalized %q", position.TripID, lowerTripID)
 		}
 	})
 }

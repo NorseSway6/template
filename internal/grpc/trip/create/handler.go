@@ -1,0 +1,43 @@
+package create
+
+import (
+	"context"
+
+	dtrip "github.com/NorseSway6/template.git/internal/domain/trip"
+	tripv1 "github.com/NorseSway6/template.git/internal/generated/trip/v1"
+	"github.com/NorseSway6/template.git/internal/grpc/domainerror"
+)
+
+// Handler обрабатывает gRPC запросы для создания поездки.
+type Handler struct {
+	uc usecase
+}
+
+// New создает новый Handler.
+func New(uc usecase) *Handler {
+	return &Handler{uc: uc}
+}
+
+// CreateTrip создает поездку.
+func (h *Handler) CreateTrip(ctx context.Context, req *tripv1.CreateTripRequest) (*tripv1.Trip, error) {
+	if req == nil {
+		err := &dtrip.ValidationError{Field: "request", Reason: "is required"}
+		return nil, domainerror.WriteError(ctx, err)
+	}
+	if req.StartPoint == nil || req.EndPoint == nil {
+		err := &dtrip.ValidationError{Field: "points", Reason: "start_point and end_point are required"}
+		return nil, domainerror.WriteError(ctx, err)
+	}
+
+	t, err := h.uc.Do(ctx, toInput(req))
+	if err != nil {
+		return nil, domainerror.WriteError(ctx, err)
+	}
+
+	result, err := toProto(t)
+	if err != nil {
+		return nil, domainerror.WriteError(ctx, err)
+	}
+
+	return result, nil
+}

@@ -55,6 +55,21 @@ func (mr *MocktripRepositoryMockRecorder) Create(ctx, t any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Create", reflect.TypeOf((*MocktripRepository)(nil).Create), ctx, t)
 }
 
+// CreateFromCommand mocks base method.
+func (m *MocktripRepository) CreateFromCommand(ctx context.Context, t *trip.Trip, commandID string) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CreateFromCommand", ctx, t, commandID)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// CreateFromCommand indicates an expected call of CreateFromCommand.
+func (mr *MocktripRepositoryMockRecorder) CreateFromCommand(ctx, t, commandID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateFromCommand", reflect.TypeOf((*MocktripRepository)(nil).CreateFromCommand), ctx, t, commandID)
+}
+
 // MocktxManager is a mock of txManager interface.
 type MocktxManager struct {
 	ctrl     *gomock.Controller

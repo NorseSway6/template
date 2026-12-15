@@ -17,7 +17,7 @@ import (
 	"github.com/NorseSway6/template.git/internal/model"
 )
 
-func TestCreatePositionCancelsQueuedPushAfterSuccessfulSave(t *testing.T) {
+func TestCreatePositionReturnsCreatedAfterSuccessfulSave(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	tripID := uuid.NewString()
 	uc := NewMockusecase(ctrl)
@@ -34,9 +34,7 @@ func TestCreatePositionCancelsQueuedPushAfterSuccessfulSave(t *testing.T) {
 			return &got, nil
 		},
 	)
-	canceller := NewMockqueueCanceller(ctrl)
-	canceller.EXPECT().Cancel(tripID)
-	handler := New(uc, canceller)
+	handler := New(uc)
 	body := `{"coordinates":{"latitude":59.93,"longitude":30.33},"recorded_at":"2026-11-15T00:00:00Z"}`
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/trips/"+tripID+"/positions", strings.NewReader(body))
 	res := httptest.NewRecorder()
@@ -66,7 +64,7 @@ func TestCreatePositionRejectsIncorrectFieldCasing(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
-			handler := New(NewMockusecase(ctrl), NewMockqueueCanceller(ctrl))
+			handler := New(NewMockusecase(ctrl))
 			tripID := uuid.New()
 			req := httptest.NewRequest(
 				http.MethodPost,

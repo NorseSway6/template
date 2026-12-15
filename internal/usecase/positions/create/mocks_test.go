@@ -143,3 +143,51 @@ func (mr *MockmetricsMockRecorder) PositionSaved(ctx any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PositionSaved", reflect.TypeOf((*Mockmetrics)(nil).PositionSaved), ctx)
 }
+
+// MockpositionEffects is a mock of positionEffects interface.
+type MockpositionEffects struct {
+	ctrl     *gomock.Controller
+	recorder *MockpositionEffectsMockRecorder
+	isgomock struct{}
+}
+
+// MockpositionEffectsMockRecorder is the mock recorder for MockpositionEffects.
+type MockpositionEffectsMockRecorder struct {
+	mock *MockpositionEffects
+}
+
+// NewMockpositionEffects creates a new mock instance.
+func NewMockpositionEffects(ctrl *gomock.Controller) *MockpositionEffects {
+	mock := &MockpositionEffects{ctrl: ctrl}
+	mock.recorder = &MockpositionEffectsMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockpositionEffects) EXPECT() *MockpositionEffectsMockRecorder {
+	return m.recorder
+}
+
+// Cancel mocks base method.
+func (m *MockpositionEffects) Cancel(tripID string) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "Cancel", tripID)
+}
+
+// Cancel indicates an expected call of Cancel.
+func (mr *MockpositionEffectsMockRecorder) Cancel(tripID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Cancel", reflect.TypeOf((*MockpositionEffects)(nil).Cancel), tripID)
+}
+
+// Publish mocks base method.
+func (m *MockpositionEffects) Publish(position *trip.Position) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "Publish", position)
+}
+
+// Publish indicates an expected call of Publish.
+func (mr *MockpositionEffectsMockRecorder) Publish(position any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Publish", reflect.TypeOf((*MockpositionEffects)(nil).Publish), position)
+}
