@@ -24,29 +24,32 @@ import (
 )
 
 const (
-	resultSuccess        = "success"
-	resultDuplicate      = "duplicate"
-	resultError          = "error"
-	resultDLQ            = "dlq"
-	partitionConcurrency = 8
-	lagPollInterval      = 5 * time.Second
+	resultSuccess         = "success"
+	resultDuplicate       = "duplicate"
+	resultError           = "error"
+	resultDLQ             = "dlq"
+	partitionConcurrency  = 8
+	lagPollInterval       = 5 * time.Second
+	offsetCommitTimeout   = time.Second
+	offsetCommitRetryWait = time.Second
 )
 
 // Consumer представляет потребителя команд создания поездок из Kafka.
 type Consumer struct {
-	reader         reader
-	dlq            deadLetterPublisher
-	usecase        createTripUsecase
-	metrics        metrics
-	logger         *slog.Logger
-	timeout        time.Duration
-	workCtx        context.Context
-	cancelWork     context.CancelFunc
-	readerClose    sync.Once
-	readerCloseErr error
-	abortOnce      sync.Once
-	closeOnce      sync.Once
-	closeErr       error
+	reader          reader
+	dlq             deadLetterPublisher
+	usecase         createTripUsecase
+	metrics         metrics
+	logger          *slog.Logger
+	timeout         time.Duration
+	workCtx         context.Context
+	cancelWork      context.CancelFunc
+	commitRetryWait time.Duration
+	readerClose     sync.Once
+	readerCloseErr  error
+	abortOnce       sync.Once
+	closeOnce       sync.Once
+	closeErr        error
 }
 
 // createTripCommand представляет команду создания поездки, полученную из Kafka.
@@ -161,7 +164,7 @@ func New(
 	workCtx, cancelWork := context.WithCancel(context.Background())
 	return &Consumer{
 		reader: r, dlq: dlq, usecase: uc, metrics: commandMetrics, timeout: timeout, logger: logger,
-		workCtx: workCtx, cancelWork: cancelWork,
+		workCtx: workCtx, cancelWork: cancelWork, commitRetryWait: offsetCommitRetryWait,
 	}, nil
 }
 
@@ -314,8 +317,8 @@ func (c *Consumer) processMessage(ctx context.Context, message kafka.Message) er
 		"reason", reason,
 		"error", err,
 	)
+	c.metrics.Consumed(traceCtx, resultDLQ)
 	if commitErr := c.commitAfterDLQ(traceCtx, message); commitErr != nil {
-		c.metrics.Consumed(traceCtx, resultDLQ)
 		c.logger.WarnContext(processCtx, "commit trip command offset failed after DLQ delivery",
 			"topic", message.Topic,
 			"partition", message.Partition,
@@ -324,7 +327,6 @@ func (c *Consumer) processMessage(ctx context.Context, message kafka.Message) er
 		)
 		return commitErr
 	}
-	c.metrics.Consumed(traceCtx, resultDLQ)
 	return nil
 }
 
@@ -392,35 +394,41 @@ func (c *Consumer) commit(ctx context.Context, message kafka.Message) error {
 
 // commitAfterDLQ подтверждает обработку сообщения после отправки в DLQ, повторяя попытки при неудаче.
 func (c *Consumer) commitAfterDLQ(ctx context.Context, message kafka.Message) error {
-	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.timeout)
+	retryCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	stopAbort := context.AfterFunc(c.workCtx, cancel)
 	defer stopAbort()
 	defer cancel()
-	if c.workCtx.Err() != nil {
-		cancel()
-	}
 
 	var lastErr error
+	attempt := 0
 	for {
-		if lastErr = c.commit(commitCtx, message); lastErr == nil {
-			return nil
-		}
-		c.metrics.OffsetCommitFailed(commitCtx, "dlq")
-		if commitCtx.Err() != nil {
-			return errors.Join(lastErr, commitCtx.Err())
+		if retryCtx.Err() != nil {
+			return errors.Join(lastErr, retryCtx.Err())
 		}
 
-		c.logger.WarnContext(commitCtx, "commit trip command offset failed after DLQ delivery; retrying",
-			"topic", message.Topic,
-			"partition", message.Partition,
-			"offset", message.Offset,
-			"error", lastErr,
-		)
-		timer := time.NewTimer(100 * time.Millisecond)
+		commitCtx, cancelCommit := context.WithTimeout(retryCtx, offsetCommitTimeout)
+		lastErr = c.commit(commitCtx, message)
+		cancelCommit()
+		if lastErr == nil {
+			return nil
+		}
+		attempt++
+		c.metrics.OffsetCommitFailed(retryCtx, "dlq")
+
+		if attempt == 1 || attempt%10 == 0 {
+			c.logger.WarnContext(retryCtx, "commit trip command offset failed after DLQ delivery; retrying",
+				"topic", message.Topic,
+				"partition", message.Partition,
+				"offset", message.Offset,
+				"attempt", attempt,
+				"error", lastErr,
+			)
+		}
+		timer := time.NewTimer(c.commitRetryWait)
 		select {
-		case <-commitCtx.Done():
+		case <-retryCtx.Done():
 			timer.Stop()
-			return errors.Join(lastErr, commitCtx.Err())
+			return errors.Join(lastErr, retryCtx.Err())
 		case <-timer.C:
 		}
 	}

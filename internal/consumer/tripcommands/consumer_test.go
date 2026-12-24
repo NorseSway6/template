@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -78,6 +79,7 @@ type testReader struct {
 	closeWait   chan struct{}
 	stats       kafka.ReaderStats
 	commitErr   error
+	commitErrFn func() error
 	closeErr    error
 }
 
@@ -89,7 +91,7 @@ func newTestReader(messages ...kafka.Message) *testReader {
 	return &testReader{
 		messages:    ch,
 		commits:     make(chan kafka.Message, len(messages)),
-		commitCalls: make(chan struct{}, len(messages)),
+		commitCalls: make(chan struct{}, 1024),
 		closed:      make(chan struct{}),
 	}
 }
@@ -109,6 +111,11 @@ func (r *testReader) CommitMessages(ctx context.Context, messages ...kafka.Messa
 	r.commitCalls <- struct{}{}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if r.commitErrFn != nil {
+		if err := r.commitErrFn(); err != nil {
+			return err
+		}
 	}
 	if r.commitErr != nil {
 		return r.commitErr
@@ -175,6 +182,15 @@ func waitForMessage(t *testing.T, ch <-chan kafka.Message) kafka.Message {
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for Kafka message")
 		return kafka.Message{}
+	}
+}
+
+func waitForSignal(t *testing.T, ch <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for signal")
 	}
 }
 
@@ -366,7 +382,13 @@ func TestConsumerCommitsToDLQWithFreshContextAfterProcessingTimeout(t *testing.T
 func TestConsumerDistinguishesDLQDeliveryFromOffsetCommitFailure(t *testing.T) {
 	message := kafka.Message{Topic: testCommandsTopic, Partition: 2, Offset: 44, Value: []byte(`{`)}
 	reader := newTestReader(message)
-	reader.commitErr = errors.New("broker unavailable")
+	var commitAttempts atomic.Int32
+	reader.commitErrFn = func() error {
+		if commitAttempts.Add(1) <= 2 {
+			return errors.New("broker unavailable")
+		}
+		return nil
+	}
 	dlq := newTestDLQ()
 	metrics := &testMetrics{}
 	consumer, err := New(reader, dlq, testUsecase{
@@ -377,19 +399,77 @@ func TestConsumerDistinguishesDLQDeliveryFromOffsetCommitFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
+	consumer.commitRetryWait = time.Millisecond
 	defer consumer.Close()
 
-	if err := consumer.processMessage(context.Background(), message); err == nil {
-		t.Fatal("processMessage() error = nil, want offset commit error")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- consumer.Run(ctx) }()
+	if got := waitForMessage(t, reader.commits); got.Offset != message.Offset {
+		t.Errorf("committed offset = %d, want %d", got.Offset, message.Offset)
 	}
 	if len(dlq.messages) != 1 {
 		t.Fatalf("DLQ messages = %d, want 1", len(dlq.messages))
 	}
+	select {
+	case err := <-done:
+		t.Fatalf("Run() stopped after recovering from offset commit errors: %v", err)
+	default:
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run() error after cancellation = %v", err)
+	}
 	if len(metrics.results) != 1 || metrics.results[0] != resultDLQ {
 		t.Errorf("consumed results = %v, want [%s]", metrics.results, resultDLQ)
 	}
-	if len(metrics.commitFailures) != 1 || metrics.commitFailures[0] != "dlq" {
-		t.Errorf("offset commit failures = %v, want [dlq]", metrics.commitFailures)
+	if len(metrics.commitFailures) != 2 || metrics.commitFailures[0] != "dlq" || metrics.commitFailures[1] != "dlq" {
+		t.Errorf("offset commit failures = %v, want [dlq dlq]", metrics.commitFailures)
+	}
+}
+
+func TestConsumerKeepsRunningWhenDLQOffsetCommitKeepsFailing(t *testing.T) {
+	message := kafka.Message{Topic: testCommandsTopic, Partition: 2, Offset: 45, Value: []byte(`{`)}
+	reader := newTestReader(message)
+	dlq := newTestDLQ()
+	brokerAvailable := atomic.Bool{}
+	reader.commitErrFn = func() error {
+		if !brokerAvailable.Load() {
+			return errors.New("broker unavailable")
+		}
+		return nil
+	}
+	metrics := &testMetrics{}
+	consumer := newTestConsumer(t, reader, dlq, testUsecase{
+		do: func(context.Context, model.CreateTripInput, string) (*domaintrip.Trip, bool, error) {
+			return nil, false, nil
+		},
+	}, metrics)
+	consumer.commitRetryWait = time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- consumer.Run(ctx) }()
+	waitForMessage(t, dlq.messages)
+	waitForSignal(t, reader.commitCalls)
+
+	select {
+	case err := <-done:
+		t.Fatalf("Run() stopped while Kafka offset commit was unavailable: %v", err)
+	case <-time.After(25 * time.Millisecond):
+	}
+	brokerAvailable.Store(true)
+	if got := waitForMessage(t, reader.commits); got.Offset != message.Offset {
+		t.Errorf("committed offset = %d, want %d", got.Offset, message.Offset)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("Run() stopped after broker recovered: %v", err)
+	default:
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run() error after cancellation = %v", err)
 	}
 }
 
