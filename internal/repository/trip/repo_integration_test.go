@@ -72,6 +72,70 @@ func TestRepositoryCreateSuccess(t *testing.T) {
 	}
 }
 
+func TestRepositoryCreateFromCommandIsIdempotent(t *testing.T) {
+	ctx := context.Background()
+	pool := setupIntegrationDB(t, ctx)
+	repo := New(pool, 3*time.Second)
+	txManager := transaction.New(pool, 3*time.Second)
+	now := time.Now().UTC()
+	userID := uuid.NewString()
+	driverID := uuid.NewString()
+	commandID := uuid.NewString()
+
+	newTrip := func() *domaintrip.Trip {
+		result, err := domaintrip.New(
+			uuid.NewString(),
+			userID,
+			driverID,
+			1450,
+			domaintrip.Point{Latitude: 59.9, Longitude: 30.3},
+			domaintrip.Point{Latitude: 59.8, Longitude: 30.4},
+			now,
+		)
+		if err != nil {
+			t.Fatalf("create test trip: %v", err)
+		}
+		return result
+	}
+
+	firstTrip := newTrip()
+	firstCreated := false
+	if err := txManager.Do(ctx, func(ctx context.Context) error {
+		var err error
+		firstCreated, err = repo.CreateFromCommand(ctx, firstTrip, commandID)
+		return err
+	}); err != nil {
+		t.Fatalf("CreateFromCommand() first delivery error = %v", err)
+	}
+	if !firstCreated {
+		t.Fatal("first delivery reported as duplicate")
+	}
+
+	secondTrip := newTrip()
+	secondCreated := true
+	if err := txManager.Do(ctx, func(ctx context.Context) error {
+		var err error
+		secondCreated, err = repo.CreateFromCommand(ctx, secondTrip, commandID)
+		return err
+	}); err != nil {
+		t.Fatalf("CreateFromCommand() duplicate delivery error = %v", err)
+	}
+	if secondCreated {
+		t.Fatal("duplicate delivery created another trip")
+	}
+
+	var tripsCount, commandsCount int
+	if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM trips").Scan(&tripsCount); err != nil {
+		t.Fatalf("count trips: %v", err)
+	}
+	if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM processed_commands WHERE command_id = $1", commandID).Scan(&commandsCount); err != nil {
+		t.Fatalf("count processed command: %v", err)
+	}
+	if tripsCount != 1 || commandsCount != 1 {
+		t.Fatalf("expected one trip and one command record, got %d trips and %d command records", tripsCount, commandsCount)
+	}
+}
+
 func TestRepositoryGetByID(t *testing.T) {
 	ctx := context.Background()
 	pool := setupIntegrationDB(t, ctx)
@@ -453,6 +517,7 @@ func setupIntegrationDB(t *testing.T, ctx context.Context) *pgxpool.Pool {
 		filepath.Join("..", "..", "..", "migrations", "00003_create_idempotency_keys.sql"),
 		filepath.Join("..", "..", "..", "migrations", "00004_add_column_create_trip_positions.sql"),
 		filepath.Join("..", "..", "..", "migrations", "00005_add_trip_stale_index.sql"),
+		filepath.Join("..", "..", "..", "migrations", "00006_create_processed_commands.sql"),
 	} {
 		content, err := os.ReadFile(migrationPath)
 		if err != nil {
@@ -688,7 +753,7 @@ func TestConcurrentFinishReturnsSuccessAndConflict(t *testing.T) {
 		resume:  make(chan struct{}),
 	}
 	metrics := &finishMetrics{}
-	uc := finishuc.New(repo, txManager, time.Now, metrics, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	uc := finishuc.New(repo, txManager, time.Now, metrics, finishEventPublisher{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	handler := finishhandler.New(uc)
 	responses := make(chan *httptest.ResponseRecorder, 2)
 
@@ -771,6 +836,12 @@ type finishMetrics struct{}
 
 type idempotencyTestMetrics struct{}
 
+type finishEventPublisher struct{}
+
 func (idempotencyTestMetrics) TripCreated(context.Context) {}
 
 func (*finishMetrics) TripCompleted(context.Context) {}
+
+func (*finishMetrics) EventPublished(context.Context, string) {}
+
+func (finishEventPublisher) PublishTripCompleted(context.Context, *domaintrip.Trip) error { return nil }

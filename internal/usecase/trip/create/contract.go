@@ -11,6 +11,7 @@ import (
 type (
 	tripRepository interface {
 		Create(ctx context.Context, t *trip.Trip) error
+		CreateFromCommand(ctx context.Context, t *trip.Trip, commandID string) (bool, error)
 	}
 
 	txManager interface {

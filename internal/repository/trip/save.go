@@ -43,6 +43,42 @@ func (r *Repository) Create(ctx context.Context, t *trip.Trip) error {
 	return r.insertHistory(ctx, exec, t.ID, nil, t.Status, "trip created")
 }
 
+// CreateFromCommand создает новую поездку на основе команды и записывает идентификатор команды в таблицу processed_commands.
+func (r *Repository) CreateFromCommand(ctx context.Context, t *trip.Trip, commandID string) (bool, error) {
+	ctx, cancel := transaction.WithQueryTimeout(ctx, r.queryTimeout)
+	defer cancel()
+
+	exec := transaction.GetExecutor(ctx, r.pool)
+	if _, err := exec.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", commandID); err != nil {
+		return false, fmt.Errorf("lock processed command: %w", err)
+	}
+
+	var alreadyProcessed bool
+	err := exec.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM processed_commands WHERE command_id = $1)", commandID).
+		Scan(&alreadyProcessed)
+	if err != nil {
+		return false, fmt.Errorf("check processed command: %w", err)
+	}
+	if alreadyProcessed {
+		return false, nil
+	}
+
+	if err := r.Create(ctx, t); err != nil {
+		return false, err
+	}
+	query, args, err := r.sq.Insert("processed_commands").
+		Columns("command_id", "trip_id").
+		Values(commandID, t.ID).
+		ToSql()
+	if err != nil {
+		return false, fmt.Errorf("build insert processed command SQL: %w", err)
+	}
+	if _, err := exec.Exec(ctx, query, args...); err != nil {
+		return false, fmt.Errorf("insert processed command: %w", err)
+	}
+	return true, nil
+}
+
 // Save обновляет статус поездки и пишет в журнал переходов статуса.
 func (r *Repository) Save(ctx context.Context, t *trip.Trip) error {
 	ctx, cancel := transaction.WithQueryTimeout(ctx, r.queryTimeout)

@@ -13,8 +13,4 @@ type (
 	usecase interface {
 		Do(ctx context.Context, in model.CreatePositionInput) (*trip.Position, error)
 	}
-
-	queueCanceller interface {
-		Cancel(tripID string)
-	}
 )

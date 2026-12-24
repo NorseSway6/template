@@ -56,39 +56,3 @@ func (mr *MockusecaseMockRecorder) Do(ctx, in any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Do", reflect.TypeOf((*Mockusecase)(nil).Do), ctx, in)
 }
-
-// MockqueueCanceller is a mock of queueCanceller interface.
-type MockqueueCanceller struct {
-	ctrl     *gomock.Controller
-	recorder *MockqueueCancellerMockRecorder
-	isgomock struct{}
-}
-
-// MockqueueCancellerMockRecorder is the mock recorder for MockqueueCanceller.
-type MockqueueCancellerMockRecorder struct {
-	mock *MockqueueCanceller
-}
-
-// NewMockqueueCanceller creates a new mock instance.
-func NewMockqueueCanceller(ctrl *gomock.Controller) *MockqueueCanceller {
-	mock := &MockqueueCanceller{ctrl: ctrl}
-	mock.recorder = &MockqueueCancellerMockRecorder{mock}
-	return mock
-}
-
-// EXPECT returns an object that allows the caller to indicate expected use.
-func (m *MockqueueCanceller) EXPECT() *MockqueueCancellerMockRecorder {
-	return m.recorder
-}
-
-// Cancel mocks base method.
-func (m *MockqueueCanceller) Cancel(tripID string) {
-	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "Cancel", tripID)
-}
-
-// Cancel indicates an expected call of Cancel.
-func (mr *MockqueueCancellerMockRecorder) Cancel(tripID any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Cancel", reflect.TypeOf((*MockqueueCanceller)(nil).Cancel), tripID)
-}

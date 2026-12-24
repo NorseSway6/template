@@ -21,4 +21,9 @@ type (
 	metrics interface {
 		PositionSaved(ctx context.Context)
 	}
+
+	positionEffects interface {
+		Publish(position *trip.Position)
+		Cancel(tripID string)
+	}
 )

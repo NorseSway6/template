@@ -20,5 +20,14 @@ type (
 
 	metrics interface {
 		TripCompleted(ctx context.Context)
+		EventPublished(ctx context.Context, result string)
+	}
+
+	eventPublisher interface {
+		PublishTripCompleted(ctx context.Context, finishedTrip *trip.Trip) error
+	}
+
+	positionStreamCloser interface {
+		CloseTrip(tripID string)
 	}
 )

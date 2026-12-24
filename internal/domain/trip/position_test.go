@@ -101,3 +101,21 @@ func TestNewPosition(t *testing.T) {
 		})
 	}
 }
+
+func TestNewPositionNormalizesTripID(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, time.November, 15, 10, 0, 0, 0, time.UTC)
+	position, err := NewPosition(
+		"ABCDEFAB-CDEF-4ABC-8DEF-ABCDEFABCDEF",
+		Point{Latitude: 59.9, Longitude: 30.3},
+		now,
+		now,
+	)
+	if err != nil {
+		t.Fatalf("NewPosition() error = %v", err)
+	}
+	if position.TripID != "abcdefab-cdef-4abc-8def-abcdefabcdef" {
+		t.Errorf("TripID = %q, want normalized UUID", position.TripID)
+	}
+}
